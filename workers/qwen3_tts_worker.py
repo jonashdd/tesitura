@@ -36,7 +36,7 @@ _PROMPT_CACHE_MAX = 12
 _SPEAKER_EMB_CACHE_MAX = 12
 _DEFAULT_ANCHOR_WEIGHT = 0.85
 _STYLE_ANCHOR_WEIGHTS = {
-    "amused": 0.40,
+    "amused": 0.72,
     "whisper": 0.30,
 }
 

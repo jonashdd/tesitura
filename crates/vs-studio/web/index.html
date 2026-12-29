@@ -167,6 +167,13 @@
                 <div class="progress-track">
                   <div id="dock-progress-fill" class="progress-fill" style="width: 0%"></div>
                 </div>
+                <div id="dock-live-scrub" class="dock-live-scrub" hidden>
+                  <span id="dock-live-cur" class="time-code">0:00</span>
+                  <div class="live-audio-bar">
+                    <div id="dock-live-fill" class="live-audio-fill" style="width: 0%"></div>
+                  </div>
+                  <span id="dock-live-dur" class="time-code">0:00</span>
+                </div>
               </div>
 
               <!-- Completed Player state -->
@@ -191,12 +198,25 @@
                   </div>
 
                   <div class="player-tools">
-                    <button id="btn-toggle-breakdown" class="btn-subtle sm" type="button">Desglose de actuación</button>
-                    <a id="link-dl-wav" class="btn-icon-outline" href="#" download="discurso.wav" title="Descargar WAV 48 kHz">WAV</a>
-                    <a id="link-dl-mp3" class="btn-icon-outline" href="#" download="discurso.mp3" title="Exportar MP3 192 kbps">MP3</a>
-                    <a id="link-dl-srt" class="btn-icon-outline" href="#" download="discurso.srt" title="Exportar subtítulos SubRip (.srt)">SRT</a>
-                    <a id="link-dl-vtt" class="btn-icon-outline" href="#" download="discurso.vtt" title="Exportar subtítulos WebVTT (.vtt)">VTT</a>
-                    <a id="link-dl-json" class="btn-icon-outline" href="#" download="discurso_captions.json" title="Descargar subtítulos karaoke JSON">JSON</a>
+                    <div class="volume-control" title="Volumen de reproducción">
+                      <button id="btn-mute-toggle" class="btn-icon-plain mute-btn" type="button" aria-label="Silenciar o activar audio">
+                        <svg id="icon-volume" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M3 7h2.8L9.5 3.8v10.4L5.8 11H3V7z"/>
+                          <path class="vol-wave" d="M12.3 6.3a4 4 0 0 1 0 5.4"/>
+                          <path class="vol-wave" d="M14.4 4.2a7 7 0 0 1 0 9.6"/>
+                        </svg>
+                      </button>
+                      <input id="sld-volume" class="volume-slider" type="range" min="0" max="100" value="100" aria-label="Volumen" />
+                    </div>
+                    <button id="btn-toggle-breakdown" class="btn-subtle sm" type="button">Desglose</button>
+                    <div class="split-btn-wrap dl-split">
+                      <a id="link-dl-mp3" class="btn-split-main sm" href="#" download="discurso.mp3" title="Descargar MP3 192 kbps">MP3</a>
+                      <button id="btn-dl-chevron" class="btn-split-caret sm" type="button" aria-label="Más formatos de descarga" aria-expanded="false" aria-controls="export-menu-popover">
+                        <svg class="chev-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7">
+                          <path d="M4.5 6.5L8 10l3.5-3.5" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -593,6 +613,21 @@
       <div id="voice-pack-body" class="modal-body pack-modal-body"></div>
       <input id="inp-pack-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" hidden />
     </div>
+  </div>
+
+  <div id="export-menu-popover" class="export-popover" hidden role="menu" aria-label="Formatos de exportación">
+    <a id="link-dl-wav" class="export-menu-item" href="#" download="discurso.wav" role="menuitem">
+      <span>WAV</span><span class="export-hint">48 kHz sin pérdida</span>
+    </a>
+    <a id="link-dl-srt" class="export-menu-item" href="#" download="discurso.srt" role="menuitem">
+      <span>SRT</span><span class="export-hint">Subtítulos SubRip</span>
+    </a>
+    <a id="link-dl-vtt" class="export-menu-item" href="#" download="discurso.vtt" role="menuitem">
+      <span>VTT</span><span class="export-hint">Subtítulos WebVTT</span>
+    </a>
+    <a id="link-dl-json" class="export-menu-item" href="#" download="discurso_captions.json" role="menuitem">
+      <span>JSON</span><span class="export-hint">Karaoke palabra a palabra</span>
+    </a>
   </div>
 
   <audio id="main-audio-player" hidden></audio>

@@ -2299,8 +2299,16 @@ impl StudioApp {
                 }
             });
 
-        let tempo_override = if (speed - 1.0).abs() >= 0.01 {
-            Some(speed as f64)
+        let niche_pace_mult = match pb.id.as_str() {
+            "terror" => 0.88f32,
+            "historia_real" => 0.93f32,
+            "dilema" => 0.97f32,
+            "animado" => 1.03f32,
+            _ => 1.00f32,
+        };
+        let effective_speed = (speed * niche_pace_mult).clamp(0.75, 1.25);
+        let tempo_override = if (effective_speed - 1.0).abs() >= 0.01 {
+            Some(effective_speed as f64)
         } else {
             None
         };
@@ -2776,8 +2784,16 @@ impl StudioApp {
         }
 
         let speed = speech.speed.clamp(0.75, 1.25);
-        let tempo_override = if (speed - 1.0).abs() >= 0.01 {
-            Some(speed as f64)
+        let niche_pace_mult = match pb.id.as_str() {
+            "terror" => 0.88f32,
+            "historia_real" => 0.93f32,
+            "dilema" => 0.97f32,
+            "animado" => 1.03f32,
+            _ => 1.00f32,
+        };
+        let effective_speed = (speed * niche_pace_mult).clamp(0.75, 1.25);
+        let tempo_override = if (effective_speed - 1.0).abs() >= 0.01 {
+            Some(effective_speed as f64)
         } else {
             None
         };

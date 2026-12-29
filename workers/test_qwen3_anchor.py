@@ -102,12 +102,13 @@ class TestQwen3SpeakerIdentityAnchor(unittest.TestCase):
         self.assertGreater(cos, 0.90)
 
     def test_resolve_anchor_weight_is_style_aware_and_honors_explicit_override(self):
-        self.assertAlmostEqual(worker._resolve_anchor_weight("amused", None), 0.40, places=4)
-        self.assertAlmostEqual(worker._resolve_anchor_weight("AMUSED", None), 0.40, places=4)
+        self.assertAlmostEqual(worker._resolve_anchor_weight("amused", None), 0.72, places=4)
+        self.assertAlmostEqual(worker._resolve_anchor_weight("AMUSED", None), 0.72, places=4)
+        self.assertAlmostEqual(worker._resolve_anchor_weight("whisper", None), 0.30, places=4)
         self.assertAlmostEqual(worker._resolve_anchor_weight("dramatic", None), 0.85, places=4)
         self.assertAlmostEqual(worker._resolve_anchor_weight("default", None), 0.85, places=4)
         self.assertAlmostEqual(worker._resolve_anchor_weight(None, None), 0.85, places=4)
-        self.assertAlmostEqual(worker._resolve_anchor_weight("amused", 0.70), 0.70, places=4)
+        self.assertAlmostEqual(worker._resolve_anchor_weight("amused", 0.55), 0.55, places=4)
 
 
 class TestQwen3RollingContext(unittest.TestCase):

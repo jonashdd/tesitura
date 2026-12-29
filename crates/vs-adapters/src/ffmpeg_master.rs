@@ -229,9 +229,9 @@ impl FfmpegMaster {
             };
             filters.push(format!("volume={eff_gain:.2}dB"));
         } else if dialogue_eq {
-            // Subtle audiobook presence contrast separating 1st-person quotes from 3rd-person narration
-            filters.push("highpass=f=95:poles=2,equalizer=f=2800:t=q:w=1.4:g=1.4".into());
-            let eff_gain = (gain_db + 0.6).clamp(-12.0, 8.0);
+            // Very gentle presence lift (no volume jump) so 1st-person quotes separate subtly without snapping timbre.
+            filters.push("highpass=f=85:poles=2,equalizer=f=2800:t=q:w=1.4:g=0.5".into());
+            let eff_gain = gain_db.clamp(-12.0, 8.0);
             filters.push(format!("volume={eff_gain:.2}dB"));
         } else if gain_db.abs() >= 0.05 {
             let clamped = gain_db.clamp(-12.0, 8.0);

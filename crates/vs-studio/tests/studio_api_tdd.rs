@@ -2132,13 +2132,11 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
     assert_eq!(saved_phrases[4]["resolved_style"], "amused");
     assert_eq!(saved_phrases[4]["resolved_reaction"], "chuckle");
 
-    // Mastered audio duration reflects 5 phrases (~2.5s) + 2 regular pauses (~1.36s)
-    // + 2 tightened conversational pre-reaction pauses (~0.44s) + stitched sigh (~0.98s + 0.11s bridge)
-    // + clean chuckle (~0.40s + 0.095s bridge) => ~5.9s!
+    // Mastered audio duration reflects ~5.9s raw * (1 / 0.88) automatic terror-niche pacing => ~6.7s!
     let dur = done["speech"]["duration_seconds"].as_f64().unwrap();
     assert!(
-        (5.5..=6.4).contains(&dur),
-        "expected ~5.9s mastered audio with tightened pre-reaction pauses and stitched sigh/chuckle bridges, got {dur:.3}s"
+        (6.2..=7.2).contains(&dur),
+        "expected ~6.7s mastered terror-paced audio (0.88x niche multiplier), got {dur:.3}s"
     );
 }
 

@@ -327,6 +327,10 @@ class VoiceStudioApp {
     this.mainAudio = document.getElementById("main-audio-player");
     this.previewAudio = document.getElementById("preview-audio-player");
     this.progressAudio = new Audio();
+    const savedVol = Number(localStorage.getItem("vs_volume_v1"));
+    this.volumeLevel = Number.isFinite(savedVol) ? Math.max(0, Math.min(1, savedVol)) : 1.0;
+    this.lastNonZeroVolume = this.volumeLevel > 0 ? this.volumeLevel : 1.0;
+    this.applyVolume(this.volumeLevel);
     this.progressPreview = {
       active: false,
       started: false,
@@ -335,9 +339,12 @@ class VoiceStudioApp {
       jobStartMs: 0,
       readySegs: [],
       totalPhrases: 0,
+      playedDurBefore: 0,
+      estTotalDur: 0,
       pendingCompletion: null,
     };
     this.progressAudio.addEventListener("ended", () => this.advanceProgressPreview());
+    this.progressAudio.addEventListener("timeupdate", () => this.updateLiveScrubBar());
     this.progressAudio.addEventListener("error", () => {
       if (this.progressPreview.active) {
         this.stopProgressPreview(true);
@@ -1132,9 +1139,17 @@ class VoiceStudioApp {
       document.getElementById("dock-phase-text").textContent = statusLabel;
       document.getElementById("dock-percent-text").textContent = `${job.percent || 0}%`;
       document.getElementById("dock-progress-fill").style.width = `${job.percent || 0}%`;
+      if (this.progressPreview.active) {
+        this.updateLiveScrubBar();
+      } else {
+        const liveRow = document.getElementById("dock-live-scrub");
+        if (liveRow) liveRow.hidden = true;
+      }
       return;
     }
 
+    const liveRow = document.getElementById("dock-live-scrub");
+    if (liveRow) liveRow.hidden = true;
     progBox.hidden = true;
     playerBox.hidden = false;
 
@@ -1617,6 +1632,20 @@ class VoiceStudioApp {
     document.getElementById("tag-autocomplete").hidden = true;
   }
 
+  findEnclosingTagBounds(text, pos) {
+    // If caret sits anywhere inside an existing `[...]`, return `{ start, end }` covering the full tag.
+    const open = text.lastIndexOf("[", Math.max(0, pos - 1));
+    if (open === -1) return null;
+    const betweenOpenAndCaret = text.slice(open + 1, pos);
+    if (betweenOpenAndCaret.includes("]") || betweenOpenAndCaret.includes("\n")) return null;
+    const close = text.indexOf("]", pos);
+    if (close === -1) return null;
+    const betweenCaretAndClose = text.slice(pos, close);
+    if (betweenCaretAndClose.includes("[") || betweenCaretAndClose.includes("\n")) return null;
+    if (close - open > 64) return null;
+    return { start: open, end: close + 1 };
+  }
+
   applyAutocomplete(index) {
     const item = this.state.acItems[index];
     if (!item) return;
@@ -1624,13 +1653,20 @@ class VoiceStudioApp {
     const pos = editor.selectionStart;
     const tok = item.example_token || `[${item.canonical}]`;
     const tagStr = `${tok} `;
+    const enclosing = this.findEnclosingTagBounds(editor.value, pos);
+    const replaceStart = enclosing ? enclosing.start : this.state.acStartPos;
+    let replaceEnd = enclosing ? enclosing.end : pos;
+    // Consume trailing single space when replacing an existing full tag so spaces don't double.
+    if (enclosing && editor.value[replaceEnd] === " ") {
+      replaceEnd += 1;
+    }
     editor.focus();
-    editor.setSelectionRange(this.state.acStartPos, pos);
+    editor.setSelectionRange(replaceStart, replaceEnd);
     const ok = document.execCommand && document.execCommand("insertText", false, tagStr);
     if (!ok) {
       editor.value =
-        editor.value.slice(0, this.state.acStartPos) + tagStr + editor.value.slice(pos);
-      const newCaret = this.state.acStartPos + tagStr.length;
+        editor.value.slice(0, replaceStart) + tagStr + editor.value.slice(replaceEnd);
+      const newCaret = replaceStart + tagStr.length;
       editor.setSelectionRange(newCaret, newCaret);
     }
     this.saveEditorSelection();
@@ -1659,8 +1695,16 @@ class VoiceStudioApp {
     const rawEnd = isFocused
       ? (editor.selectionEnd ?? rawStart)
       : (this.state.lastCaretEnd ?? rawStart);
-    const start = Math.max(0, Math.min(rawStart, maxLen));
-    const end = Math.max(start, Math.min(rawEnd, maxLen));
+    let start = Math.max(0, Math.min(rawStart, maxLen));
+    let end = Math.max(start, Math.min(rawEnd, maxLen));
+    // Never insert a tag in the middle of an existing `[tag]` span (prevents orphan `urgent]`).
+    if (start === end) {
+      const enclosing = this.findEnclosingTagBounds(editor.value, start);
+      if (enclosing) {
+        start = enclosing.start;
+        end = enclosing.end;
+      }
+    }
     const prevChar = start > 0 ? editor.value[start - 1] : "";
     const nextChar = end < maxLen ? editor.value[end] : "";
     const prefix = prevChar && !/\s/.test(prevChar) ? " " : "";
@@ -1863,6 +1907,70 @@ class VoiceStudioApp {
       document.getElementById("gen-btn-label").textContent = "Generar discurso";
       showToast(`Error iniciando generación: ${err.message}`, "error");
     }
+  }
+
+  applyVolume(vol) {
+    const clamped = Math.max(0, Math.min(1, Number(vol) || 0));
+    this.volumeLevel = clamped;
+    if (clamped > 0) this.lastNonZeroVolume = clamped;
+    this.mainAudio.volume = clamped;
+    this.progressAudio.volume = clamped;
+    this.previewAudio.volume = clamped;
+    const sld = document.getElementById("sld-volume");
+    if (sld) sld.value = String(Math.round(clamped * 100));
+    const muteBtn = document.getElementById("btn-mute-toggle");
+    if (muteBtn) muteBtn.classList.toggle("muted", clamped === 0);
+    try {
+      localStorage.setItem("vs_volume_v1", String(clamped));
+    } catch (_) {}
+  }
+
+  updateLiveScrubBar() {
+    const liveRow = document.getElementById("dock-live-scrub");
+    if (!liveRow) return;
+    if (!this.progressPreview.active) {
+      liveRow.hidden = true;
+      return;
+    }
+    const segs = this.progressPreview.readySegs || [];
+    const doneDur = segs
+      .filter((s) => Number(s.index) < this.progressPreview.nextIndex)
+      .reduce((acc, s) => acc + (Number(s.duration_sec) || 0), 0);
+    const totalReadyDur = segs.reduce((acc, s) => acc + (Number(s.duration_sec) || 0), 0);
+    const avgDur = segs.length > 0 ? totalReadyDur / segs.length : 5;
+    const estTotal = Math.max(
+      totalReadyDur,
+      avgDur * Math.max(this.progressPreview.totalPhrases || segs.length, 1)
+    );
+    const cur = doneDur + (Number(this.progressAudio.currentTime) || 0);
+    const pct = estTotal > 0 ? Math.min(100, (cur / estTotal) * 100) : 0;
+    liveRow.hidden = false;
+    const fill = document.getElementById("dock-live-fill");
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+    const curEl = document.getElementById("dock-live-cur");
+    if (curEl) curEl.textContent = formatClock(cur);
+    const durEl = document.getElementById("dock-live-dur");
+    if (durEl) durEl.textContent = `~${formatClock(estTotal)}`;
+  }
+
+  toggleExportPopover(forceOpen) {
+    const pop = document.getElementById("export-menu-popover");
+    const caret = document.getElementById("btn-dl-chevron");
+    if (!pop || !caret) return;
+    const open = typeof forceOpen === "boolean" ? forceOpen : pop.hidden;
+    if (!open) {
+      pop.hidden = true;
+      caret.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const rect = caret.getBoundingClientRect();
+    pop.hidden = false;
+    const popRect = pop.getBoundingClientRect();
+    const left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, rect.right - popRect.width));
+    const top = Math.max(12, rect.top - popRect.height - 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    caret.setAttribute("aria-expanded", "true");
   }
 
   advanceProgressPreview() {
@@ -2780,6 +2888,37 @@ class VoiceStudioApp {
     document.getElementById("btn-cancel-job").addEventListener("click", () => {
       this.handleCancelJob();
     });
+
+    const volSlider = document.getElementById("sld-volume");
+    if (volSlider) {
+      volSlider.value = String(Math.round(this.volumeLevel * 100));
+      volSlider.addEventListener("input", () => {
+        this.applyVolume(Number(volSlider.value) / 100);
+      });
+    }
+    const muteBtn = document.getElementById("btn-mute-toggle");
+    if (muteBtn) {
+      muteBtn.addEventListener("click", () => {
+        this.applyVolume(this.volumeLevel > 0 ? 0 : this.lastNonZeroVolume || 1.0);
+      });
+    }
+
+    const dlCaret = document.getElementById("btn-dl-chevron");
+    const dlPop = document.getElementById("export-menu-popover");
+    if (dlCaret && dlPop) {
+      dlCaret.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleExportPopover();
+      });
+      dlPop.addEventListener("click", () => {
+        this.toggleExportPopover(false);
+      });
+      document.addEventListener("click", (e) => {
+        if (!dlPop.hidden && !dlPop.contains(e.target) && !dlCaret.contains(e.target)) {
+          this.toggleExportPopover(false);
+        }
+      });
+    }
 
     // Voice pill dropdown, inspector voice preview & picker modal
     document.getElementById("btn-voice-pill").addEventListener("click", (e) => {
