@@ -327,13 +327,23 @@ class VoiceStudioApp {
     this.mainAudio = document.getElementById("main-audio-player");
     this.previewAudio = document.getElementById("preview-audio-player");
     this.progressAudio = new Audio();
-    this.progressPreview = { active: false, nextIndex: 1, waiting: false };
+    this.progressPreview = {
+      active: false,
+      started: false,
+      nextIndex: 1,
+      waiting: false,
+      jobStartMs: 0,
+      readySegs: [],
+      totalPhrases: 0,
+      pendingCompletion: null,
+    };
     this.progressAudio.addEventListener("ended", () => this.advanceProgressPreview());
     this.progressAudio.addEventListener("error", () => {
       if (this.progressPreview.active) {
-        this.stopProgressPreview();
+        this.stopProgressPreview(true);
       }
     });
+    this.mainAudio.addEventListener("play", () => this.stopProgressPreview(true));
     this.parseDebounce = null;
     this.draftSaveTimer = null;
     this.pollTimer = null;
@@ -1047,47 +1057,84 @@ class VoiceStudioApp {
     if (isGenerating) {
       progBox.hidden = false;
       playerBox.hidden = true;
-      const cacheNote =
-        job.cache_hits > 0
-          ? ` (${job.cache_hits} en caché · ${job.synthesized_count || 0} nuevas)`
-          : "";
-      document.getElementById("dock-phase-text").textContent =
-        `${job.phase || "Sintetizando..."}${cacheNote}`;
-      document.getElementById("dock-percent-text").textContent = `${job.percent || 0}%`;
-      document.getElementById("dock-progress-fill").style.width = `${job.percent || 0}%`;
-      const prevBtn = document.getElementById("btn-preview-progress");
-      if (prevBtn) {
-        const segs = Array.isArray(job.ready_segments) ? job.ready_segments : [];
-        const readyByIdx = new Set(segs.map((s) => Number(s.index)));
-        // Contiguous prefix strictly starting at phrase #1 (never mid-script!).
-        let contiguous = 0;
-        while (readyByIdx.has(contiguous + 1)) {
-          contiguous += 1;
-        }
-        prevBtn.hidden = contiguous === 0 && !this.progressPreview.active;
-        if (this.progressPreview.active && this.progressPreview.waiting) {
-          const nextSeg = segs.find((s) => Number(s.index) === this.progressPreview.nextIndex);
-          if (nextSeg) {
-            this.progressPreview.waiting = false;
-            this.progressAudio.src = nextSeg.audio_url;
-            this.progressAudio.play().catch(() => this.stopProgressPreview());
-          }
-        }
-        if (this.progressPreview.active) {
-          prevBtn.classList.add("playing");
-          prevBtn.textContent = this.progressPreview.waiting
-            ? `⏸ Esperando #${this.progressPreview.nextIndex}...`
-            : `⏹ Avance (#${this.progressPreview.nextIndex}/${job.total_phrases || contiguous})`;
-        } else {
-          prevBtn.classList.remove("playing");
-          prevBtn.textContent = `▶ Escuchar avance (${contiguous}/${job.total_phrases || contiguous})`;
+      const segs = Array.isArray(job.ready_segments) ? job.ready_segments : [];
+      this.progressPreview.readySegs = segs;
+      this.progressPreview.totalPhrases = Number(job.total_phrases) || 0;
+
+      // Compute contiguous ready audio starting strictly at phrase #1
+      const byIdx = new Map(segs.map((s) => [Number(s.index), s]));
+      let contiguous = 0;
+      let contiguousDurSec = 0;
+      while (byIdx.has(contiguous + 1)) {
+        contiguous += 1;
+        contiguousDurSec += Number(byIdx.get(contiguous).duration_sec) || 0;
+      }
+
+      // Compute remaining ETA solely in seconds (no technical batch jargon)
+      const total = Number(job.total_phrases) || 0;
+      const hits = Number(job.cache_hits) || 0;
+      const doneNew = Number(job.synthesized_count) || 0;
+      const remainingNew = Math.max(0, total - hits - doneNew);
+      const elapsedSec = this.progressPreview.jobStartMs
+        ? Math.max(0, (Date.now() - this.progressPreview.jobStartMs) / 1000)
+        : 0;
+      let remainingSec = null;
+      if (remainingNew === 0) {
+        remainingSec = 2;
+      } else if (doneNew >= 1 && elapsedSec > 1.0) {
+        const secPerNew = elapsedSec / doneNew;
+        remainingSec = Math.max(1, Math.round(remainingNew * secPerNew + 2));
+      }
+
+      // Resume waiting auto-preview without recursion if the next phrase arrived
+      if (this.progressPreview.active && this.progressPreview.waiting) {
+        const nextSeg = byIdx.get(this.progressPreview.nextIndex);
+        if (nextSeg) {
+          this.progressPreview.waiting = false;
+          this.progressAudio.src = nextSeg.audio_url;
+          this.progressAudio.play().catch(() => this.stopProgressPreview(true));
         }
       }
+
+      // Auto-start progressive playback ONCE when ready audio covers the remaining generation time
+      if (
+        !this.progressPreview.started &&
+        !this.progressPreview.active &&
+        contiguous >= 1 &&
+        remainingSec !== null &&
+        contiguousDurSec + 1.0 >= remainingSec
+      ) {
+        const firstSeg = byIdx.get(1);
+        if (firstSeg) {
+          if (!this.mainAudio.paused) this.mainAudio.pause();
+          if (!this.previewAudio.paused) this.previewAudio.pause();
+          this.progressPreview.started = true;
+          this.progressPreview.active = true;
+          this.progressPreview.waiting = false;
+          this.progressPreview.nextIndex = 1;
+          this.progressAudio.src = firstSeg.audio_url;
+          this.progressAudio.play().catch(() => {
+            this.progressPreview.active = false;
+          });
+        }
+      }
+
+      const rawPhase = String(job.phase || "").toLowerCase();
+      let statusLabel;
+      if (rawPhase.includes("descargando")) {
+        statusLabel = job.phase;
+      } else if (remainingSec !== null) {
+        statusLabel = `Generando… ~${remainingSec} s restantes`;
+      } else {
+        statusLabel = "Generando… calculando tiempo";
+      }
+
+      document.getElementById("dock-phase-text").textContent = statusLabel;
+      document.getElementById("dock-percent-text").textContent = `${job.percent || 0}%`;
+      document.getElementById("dock-progress-fill").style.width = `${job.percent || 0}%`;
       return;
     }
 
-    const prevBtn = document.getElementById("btn-preview-progress");
-    if (prevBtn) prevBtn.hidden = true;
     progBox.hidden = true;
     playerBox.hidden = false;
 
@@ -1818,60 +1865,42 @@ class VoiceStudioApp {
     }
   }
 
-  toggleProgressPreview() {
-    if (this.progressPreview.active) {
-      this.stopProgressPreview();
-      return;
-    }
-    const job = this.state.activeJob;
-    const segs = job && Array.isArray(job.ready_segments) ? job.ready_segments : [];
-    // ALWAYS start strictly from phrase #1 (never jump into the middle of the script).
-    const firstSeg = segs.find((s) => Number(s.index) === 1);
-    if (!firstSeg) return;
-    if (!this.mainAudio.paused) this.mainAudio.pause();
-    if (!this.previewAudio.paused) this.previewAudio.pause();
-    this.progressPreview = { active: true, nextIndex: 1, waiting: false };
-    this.playProgressSegment(firstSeg);
-    this.renderDock();
-  }
-
-  playProgressSegment(seg) {
-    this.progressPreview.waiting = false;
-    this.progressPreview.nextIndex = Number(seg.index);
-    this.progressAudio.src = seg.audio_url;
-    this.progressAudio.play().catch(() => {
-      if (this.progressPreview.active) this.stopProgressPreview();
-    });
-  }
-
   advanceProgressPreview() {
     if (!this.progressPreview.active) return;
     this.progressPreview.nextIndex += 1;
-    const job = this.state.activeJob;
-    const segs = job && Array.isArray(job.ready_segments) ? job.ready_segments : [];
+    const segs = this.progressPreview.readySegs || [];
     const nextSeg = segs.find((s) => Number(s.index) === this.progressPreview.nextIndex);
     if (nextSeg) {
-      this.playProgressSegment(nextSeg);
-    } else {
-      this.progressPreview.waiting = true;
+      this.progressPreview.waiting = false;
+      this.progressAudio.src = nextSeg.audio_url;
+      this.progressAudio.play().catch(() => this.stopProgressPreview(true));
+      return;
     }
-    this.renderDock();
+    // If generation already completed and all segments finished, just stop quietly (already loaded paused).
+    if (!this.state.activeJobId) {
+      this.stopProgressPreview(true);
+      return;
+    }
+    this.progressPreview.waiting = true;
   }
 
-  stopProgressPreview() {
+  stopProgressPreview(silent = false) {
     const wasActive = this.progressPreview.active;
-    this.progressPreview = { active: false, nextIndex: 1, waiting: false };
-    if (!wasActive && !this.progressAudio.hasAttribute("src")) return;
-    try {
-      this.progressAudio.pause();
-      // Never call .load() after removing src: Chromium dispatches an error event that would loop.
-      this.progressAudio.removeAttribute("src");
-    } catch (_) {}
-    if (wasActive && this.state.activeJob) this.renderDock();
+    this.progressPreview.active = false;
+    this.progressPreview.waiting = false;
+    this.progressPreview.pendingCompletion = null;
+    if (this.progressAudio.hasAttribute("src")) {
+      try {
+        this.progressAudio.pause();
+        // Never call .load() after removing src: Chromium dispatches an error event that would loop.
+        this.progressAudio.removeAttribute("src");
+      } catch (_) {}
+    }
+    if (!silent && wasActive && this.state.activeJob) this.renderDock();
   }
 
   async handleCancelJob() {
-    this.stopProgressPreview();
+    this.stopProgressPreview(true);
     const jobId = this.state.activeJobId;
     if (!jobId) return;
     const cancelBtn = document.getElementById("btn-cancel-job");
@@ -1893,6 +1922,17 @@ class VoiceStudioApp {
   startJobPolling(jobId) {
     clearInterval(this.pollTimer);
     this.pollInFlight = false;
+    this.stopProgressPreview(true);
+    this.progressPreview = {
+      active: false,
+      started: false,
+      nextIndex: 1,
+      waiting: false,
+      jobStartMs: Date.now(),
+      readySegs: [],
+      totalPhrases: 0,
+      pendingCompletion: null,
+    };
     const cancelBtn = document.getElementById("btn-cancel-job");
     if (cancelBtn) cancelBtn.disabled = false;
 
@@ -1905,7 +1945,6 @@ class VoiceStudioApp {
         this.renderDock();
 
         if (job.status === "completed") {
-          this.stopProgressPreview();
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           const btn = document.getElementById("btn-generate-speech");
@@ -1913,24 +1952,53 @@ class VoiceStudioApp {
           document.getElementById("gen-btn-label").textContent = "Generar discurso";
 
           if (job.speech) {
-            this.state.lastCacheStats = {
+            const cacheStats = {
               speechId: job.speech.id,
               cacheHits: job.cache_hits || 0,
               synthesizedCount: job.synthesized_count || 0,
             };
-            this.loadSpeechIntoPlayer(job.speech, true, job.report?.captions?.segments || null);
+            const segsMeta = job.report?.captions?.segments || null;
+            this.state.lastCacheStats = cacheStats;
+            if (this.progressPreview.active) {
+              // Keep playing seamlessly to the final phrase — NEVER restart from 0:00!
+              // Populate the final player bar paused so title/exports update cleanly right away.
+              this.progressPreview.readySegs = Array.isArray(job.ready_segments)
+                ? job.ready_segments
+                : this.progressPreview.readySegs;
+              this.loadSpeechIntoPlayer(job.speech, false, segsMeta);
+              if (this.progressPreview.waiting) {
+                const nextSeg = this.progressPreview.readySegs.find(
+                  (s) => Number(s.index) === this.progressPreview.nextIndex
+                );
+                if (nextSeg) {
+                  this.progressPreview.waiting = false;
+                  this.progressAudio.src = nextSeg.audio_url;
+                  this.progressAudio.play().catch(() => {
+                    this.stopProgressPreview(true);
+                  });
+                } else {
+                  this.stopProgressPreview(true);
+                }
+              }
+            } else {
+              // Short clip / cache hit finished before auto-preview started -> autoplay once;
+              // if preview already played to completion -> load paused (no replay!).
+              const shouldAutoplay = !this.progressPreview.started;
+              this.loadSpeechIntoPlayer(job.speech, shouldAutoplay, segsMeta);
+            }
             showToast(
               `Discurso listo (${Number(job.speech.duration_seconds).toFixed(1)}s · ${Number(job.speech.lufs).toFixed(1)} LUFS)`,
               "ok"
             );
           } else {
+            this.stopProgressPreview(true);
             showToast("Discurso completado", "ok");
           }
           this.state.speeches = await apiJson("/api/speeches");
           this.renderHistoryTab();
           this.pollVramOnly();
         } else if (job.status === "cancelled") {
-          this.stopProgressPreview();
+          this.stopProgressPreview(true);
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           this.state.activeJob = null;
@@ -1940,7 +2008,7 @@ class VoiceStudioApp {
           this.pollVramOnly();
           showToast("Generación cancelada", "info");
         } else if (job.status === "failed") {
-          this.stopProgressPreview();
+          this.stopProgressPreview(true);
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           this.state.activeJob = null;
@@ -2712,12 +2780,6 @@ class VoiceStudioApp {
     document.getElementById("btn-cancel-job").addEventListener("click", () => {
       this.handleCancelJob();
     });
-    const prevProgBtn = document.getElementById("btn-preview-progress");
-    if (prevProgBtn) {
-      prevProgBtn.addEventListener("click", () => {
-        this.toggleProgressPreview();
-      });
-    }
 
     // Voice pill dropdown, inspector voice preview & picker modal
     document.getElementById("btn-voice-pill").addEventListener("click", (e) => {
