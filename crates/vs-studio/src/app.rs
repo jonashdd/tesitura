@@ -503,15 +503,15 @@ pub fn compute_phrase_cache_key_with_context(
 }
 
 /// Resolves the canonical speaker-identity anchor clip for Qwen3-TTS styled phrases.
-/// Returns `Some(canonical_default_ref)` for expressive non-default, non-whisper styles
-/// (e.g. `dramatic`, `amused`) when a distinct `default` clip exists, and `None` for
-/// `default` (already canonical) and `whisper` (to preserve genuine human whisper timbre).
+/// Returns `Some(canonical_default_ref)` for expressive non-default styles when a distinct
+/// `default` clip exists (`whisper` uses a gentle 0.30 blend inside the worker so it stays
+/// hushed without drifting into an exaggerated ASMR hiss).
 pub fn resolve_qwen3_anchor_ref(
     style_key: &str,
     ref_audio: Option<&Path>,
     canonical_default_ref: Option<&Path>,
 ) -> Option<PathBuf> {
-    if style_key == "default" || style_key == "whisper" {
+    if style_key == "default" {
         return None;
     }
     let ref_p = ref_audio?;

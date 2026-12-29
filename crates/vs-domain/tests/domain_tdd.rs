@@ -2073,8 +2073,8 @@ fn editorial_cleaner_strips_clutter_converts_vocal_cues_and_diversifies_director
         "gerund+adverb split must merge cleanly:\n{out}"
     );
     assert!(
-        out.contains("le susurró: [whisper] «Au... re... lio...»"),
-        "colon+quote must merge AND get [whisper]:\n{out}"
+        out.contains("le susurró: [whisper] «Aurelio...»"),
+        "colon+quote must merge, collapse syllable ellipses, AND get [whisper]:\n{out}"
     );
 
     // 2. Safeguards: narrative parenthetical, clock times, bare domains, dialogue em-dash preserved
@@ -2101,10 +2101,13 @@ fn editorial_cleaner_strips_clutter_converts_vocal_cues_and_diversifies_director
         directed.tagged_text
     );
     assert!(
-        directed.tagged_text.contains("le susurró: [whisper] «Au... re... lio...»"),
-        "le susurró quote must get [whisper], got:\n{}",
+        directed.tagged_text.contains("le susurró: [whisper] «Aurelio...»"),
+        "le susurró quote must collapse syllable ellipses and get [whisper], got:\n{}",
         directed.tagged_text
     );
+    // Standalone Spanish pauses must stay intact!
+    let pause_keep = vs_domain::script_cleaner::clean_editorial_script("«No... sé... yo...»", false).cleaned_text;
+    assert_eq!(pause_keep, "«No... sé... yo...»");
     assert!(
         !directed.tagged_text.contains("[dramatic]")
             || directed.tagged_text.matches("[dramatic]").count() <= 2,

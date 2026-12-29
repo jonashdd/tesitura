@@ -3271,12 +3271,13 @@ async fn qwen3_speaker_identity_anchor_propagates_selectively_and_v4_phrase_cach
     assert_eq!(fname(&r_def.ref_audio), "style_default.wav");
     assert!(r_def.anchor_ref_audio.is_none());
 
-    // 2. whisper -> MUST NOT anchor (preserves genuine human whisper!)
+    // 2. whisper -> gentle 0.30 canonical anchor blend (prevents over-breathy ASMR drift)
     let r_whisp = find_req("Susurro");
     assert_eq!(fname(&r_whisp.ref_audio), "style_whisper.wav");
-    assert!(
-        r_whisp.anchor_ref_audio.is_none(),
-        "whisper must keep anchor_ref_audio=None"
+    assert_eq!(
+        fname(&r_whisp.anchor_ref_audio),
+        "style_default.wav",
+        "whisper must gently anchor to style_default.wav (worker uses 0.30 weight)"
     );
 
     // 3. dramatic -> MUST anchor to style_default.wav!

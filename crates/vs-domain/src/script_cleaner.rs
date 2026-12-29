@@ -417,6 +417,74 @@ fn clean_inline_editorial(
 /// scene headings, role prefixes, dividers, timestamps, Markdown, emojis, URLs,
 /// hashtags, and camera/music/SFX directions) while preserving story text,
 /// narrative parentheticals, bare domains, clock times, dialogue dashes, and PUA placeholders.
+fn syllable_ellipsis_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|(?P<lead>[^\p{L}]))(?P<seq>(?:\p{L}{1,4}(?:\.{2,}|…)\s*){2,}\p{L}{1,4})(?P<trail>\.{2,}|…)?")
+            .expect("valid syllable ellipsis regex")
+    })
+}
+
+fn ellipsis_sep_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:\.{2,}|…)\s*").expect("valid ellipsis sep regex"))
+}
+
+fn is_standalone_short_spanish_word(tok: &str) -> bool {
+    matches!(
+        strip_accents_lower(tok).as_str(),
+        "a" | "y" | "o" | "u" | "e"
+            | "no" | "si" | "ya" | "yo" | "tu" | "el" | "la" | "lo" | "le"
+            | "me" | "te" | "se" | "mi" | "su" | "es" | "ha" | "va" | "vi"
+            | "di" | "ve" | "en" | "de" | "al" | "un"
+            | "que" | "por" | "con" | "mas" | "sin" | "los" | "las" | "uno"
+            | "una" | "dos" | "era" | "fue" | "voy" | "soy" | "son" | "hay"
+            | "hoy" | "ahi" | "ver" | "ser" | "dar" | "tan" | "muy" | "mal"
+            | "eso" | "esa" | "ese" | "fin" | "ven" | "sal" | "luz" | "voz"
+            | "nos" | "les" | "sus" | "mis" | "tus" | "dia" | "vez" | "mil"
+            | "sol" | "mar" | "rey" | "bien" | "pero" | "como" | "para"
+            | "todo" | "nada" | "aqui" | "alla" | "esto" | "algo" | "solo"
+    )
+}
+
+/// Collapses broken syllable-split words across ellipses (`«Au... re... lio...»` -> `«Aurelio...»`)
+/// so TTS pronounces the word cleanly in one breath instead of three clipped pseudo-words.
+/// Real dramatic pauses between common standalone words (`"no... sé... yo..."`) are preserved.
+fn collapse_syllable_ellipses(line: &str, changes: &mut Vec<String>) -> String {
+    let sep_re = ellipsis_sep_re();
+    let mut changed = false;
+    let out = syllable_ellipsis_re().replace_all(line, |caps: &regex::Captures<'_>| {
+        let lead = caps.name("lead").map(|m| m.as_str()).unwrap_or("");
+        let seq = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+        let trail = caps.name("trail").map(|m| m.as_str()).unwrap_or("");
+        let parts: Vec<&str> = sep_re.split(seq).filter(|p| !p.is_empty()).collect();
+        if parts.len() < 3 {
+            return caps[0].to_string();
+        }
+        // Only collapse when trailing syllables are lowercase, unaccented (unlike real verbs such as "pasó"),
+        // and the majority of chunks aren't standalone Spanish words (protects "¿Qué... pasó... al final?").
+        let tail_lower = parts[1..]
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_lowercase()));
+        let tail_has_accent = parts[1..]
+            .iter()
+            .any(|p| p.chars().any(|c| "áéíóúü".contains(c)));
+        let non_stop_count = parts
+            .iter()
+            .filter(|p| !is_standalone_short_spanish_word(p))
+            .count();
+        if !tail_lower || tail_has_accent || non_stop_count * 2 < parts.len() {
+            return caps[0].to_string();
+        }
+        changed = true;
+        format!("{lead}{}{}", parts.concat(), trail)
+    });
+    if changed {
+        push_unique(changes, "Sílabas partidas con puntos suspensivos unidas");
+    }
+    out.into_owned()
+}
+
 pub fn clean_editorial_script(raw: &str, convert_vocal_cues: bool) -> CleanEditorialResult {
     if raw.trim().is_empty() {
         return CleanEditorialResult {
@@ -479,6 +547,7 @@ pub fn clean_editorial_script(raw: &str, convert_vocal_cues: bool) -> CleanEdito
         }
 
         let cleaned = clean_inline_editorial(raw_line, convert_vocal_cues, &mut changes);
+        let cleaned = collapse_syllable_ellipses(&cleaned, &mut changes);
         if cleaned.is_empty() {
             continue;
         }
