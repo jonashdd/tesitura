@@ -3810,7 +3810,7 @@ async fn dynamic_phrase_sampling_boosts_dialogue_and_keeps_narration_grounded() 
     }
     assert_eq!(done["status"], "completed", "got {done}");
     let batches = qwen_spy.calls.lock().unwrap();
-    assert_eq!(batches.len(), 2, "narration (0.59) and dialogue (0.72) must run in separate temp-pure batches");
+    assert_eq!(batches.len(), 1, "narration (0.59) and dialogue (0.72) must share one style-pure GPU batch with per-item temperatures");
     let mut temps: Vec<f64> = batches
         .iter()
         .flat_map(|b| b.iter().filter_map(|r| r.temperature))

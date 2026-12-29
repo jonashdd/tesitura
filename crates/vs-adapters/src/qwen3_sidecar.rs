@@ -753,6 +753,12 @@ impl TtsEnginePort for Qwen3Sidecar {
                 "language".into(),
                 serde_json::Value::String(map_qwen3_language(&r.language).into()),
             );
+            if let Some(t) = r.temperature {
+                item_obj.insert("temperature".into(), serde_json::json!(t.clamp(0.3, 1.3)));
+            }
+            if let Some(p) = r.top_p {
+                item_obj.insert("top_p".into(), serde_json::json!(p.clamp(0.5, 1.0)));
+            }
             items_json.push(serde_json::Value::Object(item_obj));
             texts.push(r.text.clone());
         }

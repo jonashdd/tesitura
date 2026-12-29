@@ -59,6 +59,7 @@ _PROMPT_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _SPEAKER_EMB_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _CP_GRAPH_CACHE: dict[tuple[int, int, bool], object] = {}
 _CP_GRAPH_FAILED_KEYS: set[tuple[int, int, bool]] = set()
+_ACTIVE_SUBTALKER_SAMPLING: tuple[list[float], list[float]] | None = None
 _send_lock = threading.Lock()
 
 
@@ -321,8 +322,8 @@ class FastCodePredictorGraph:
         self.in_embeds = torch.zeros(
             (self.B, 2, in_dim), device=self.device, dtype=self.dtype
         )
-        self.inv_temp_buf = torch.ones((1, 1), device=self.device, dtype=torch.float32)
-        self.top_p_buf = torch.full((1, 1), 0.88, device=self.device, dtype=torch.float32)
+        self.inv_temp_buf = torch.ones((self.B, 1), device=self.device, dtype=torch.float32)
+        self.top_p_buf = torch.full((self.B, 1), 0.88, device=self.device, dtype=torch.float32)
         self.out_seqs = torch.zeros(
             (self.B, self.n_groups), device=self.device, dtype=torch.long
         )
@@ -399,10 +400,28 @@ class FastCodePredictorGraph:
             )
             self.out_seqs[:, step : step + 1].copy_(tok)
 
-    def run(self, inputs_embeds, temperature: float = 0.54, top_p: float = 0.88):
+    def run(self, inputs_embeds, temperature=0.54, top_p=0.88):
+        import torch
+
         self.in_embeds.copy_(inputs_embeds)
-        self.inv_temp_buf.fill_(1.0 / max(float(temperature), 1e-4))
-        self.top_p_buf.fill_(float(1.0 if top_p is None else top_p))
+        if isinstance(temperature, (list, tuple)):
+            inv_t = torch.tensor(
+                [[1.0 / max(float(t), 1e-4)] for t in temperature],
+                device=self.device,
+                dtype=torch.float32,
+            )
+            self.inv_temp_buf.copy_(inv_t)
+        else:
+            self.inv_temp_buf.fill_(1.0 / max(float(temperature), 1e-4))
+        if isinstance(top_p, (list, tuple)):
+            tp = torch.tensor(
+                [[float(1.0 if p is None else p)] for p in top_p],
+                device=self.device,
+                dtype=torch.float32,
+            )
+            self.top_p_buf.copy_(tp)
+        else:
+            self.top_p_buf.fill_(float(1.0 if top_p is None else top_p))
         self.graph.replay()
         return self._SimpleNamespace(sequences=self.out_seqs.clone())
 
@@ -444,6 +463,14 @@ def _install_fast_code_predictor(model) -> bool:
         temperature = float(raw_temp) if raw_temp is not None else 0.54
         raw_top_p = kwargs.get("top_p", 1.0)
         top_p = float(raw_top_p) if raw_top_p is not None else 1.0
+        scoped_sub = _ACTIVE_SUBTALKER_SAMPLING
+        run_temp = temperature
+        run_top_p = top_p
+        if scoped_sub is not None:
+            sub_temps, sub_top_ps = scoped_sub
+            if len(sub_temps) == batch_size and len(sub_top_ps) == batch_size:
+                run_temp = sub_temps
+                run_top_p = sub_top_ps
 
         key = (batch_size, top_k, do_sample)
         if key in _CP_GRAPH_FAILED_KEYS:
@@ -475,7 +502,7 @@ def _install_fast_code_predictor(model) -> bool:
                 return orig_generate(*args, **kwargs)
 
         try:
-            return graph.run(inputs_embeds, temperature=temperature, top_p=top_p)
+            return graph.run(inputs_embeds, temperature=run_temp, top_p=run_top_p)
         except Exception as exc:
             _CP_GRAPH_CACHE.pop(key, None)
             _CP_GRAPH_FAILED_KEYS.add(key)
@@ -923,6 +950,57 @@ def _compute_subtalker_params(temperature: float) -> tuple[float, float]:
     return sub_temp, sub_top_p
 
 
+@contextlib.contextmanager
+def _subtalker_sampling_scope(sub_temps: list[float], sub_top_ps: list[float]):
+    global _ACTIVE_SUBTALKER_SAMPLING
+    prev = _ACTIVE_SUBTALKER_SAMPLING
+    _ACTIVE_SUBTALKER_SAMPLING = (sub_temps, sub_top_ps)
+    try:
+        yield
+    finally:
+        _ACTIVE_SUBTALKER_SAMPLING = prev
+
+
+def _build_per_row_logits_processor(temps: list[float], top_ps: list[float], top_k: int, device):
+    """Apply exact per-row temperature + top_k + nucleus top_p inside a mixed batch."""
+    import torch
+    import torch.nn.functional as F
+    from transformers import LogitsProcessor, LogitsProcessorList
+
+    class _PerRowTempTopPProcessor(LogitsProcessor):
+        def __init__(self, row_temps, row_top_ps, row_top_k, dev):
+            self.inv_temps = torch.tensor(
+                [[1.0 / max(float(t), 1e-4)] for t in row_temps],
+                device=dev,
+                dtype=torch.float32,
+            )
+            self.top_ps = torch.tensor(
+                [[float(p)] for p in row_top_ps],
+                device=dev,
+                dtype=torch.float32,
+            )
+            self.top_k = int(row_top_k or 0)
+
+        def __call__(self, input_ids, scores):
+            if scores.shape[0] != self.inv_temps.shape[0]:
+                return scores
+            orig_dtype = scores.dtype
+            logits = scores.float() * self.inv_temps.to(scores.device)
+            if self.top_k > 0 and self.top_k < logits.shape[-1]:
+                kth = torch.topk(logits, self.top_k, dim=-1).values[..., -1:]
+                logits = logits.masked_fill(logits < kth, float("-inf"))
+            sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
+            probs = F.softmax(sorted_logits, dim=-1)
+            cumprobs = probs.cumsum(dim=-1)
+            remove = (cumprobs - probs) > self.top_ps.to(scores.device)
+            remove[..., 0] = False
+            sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+            out = torch.full_like(logits, float("-inf")).scatter(-1, sorted_idx, sorted_logits)
+            return out.to(orig_dtype)
+
+    return LogitsProcessorList([_PerRowTempTopPProcessor(temps, top_ps, top_k, device)])
+
+
 def _run_heterogeneous_clone_generation(
     model,
     batch_items: list[tuple[str, str, str, str, str, str | None]],
@@ -931,6 +1009,8 @@ def _run_heterogeneous_clone_generation(
     seed,
     stdout,
     anchor_weight: float | None = None,
+    item_temps: list[float] | None = None,
+    item_top_ps: list[float] | None = None,
 ):
     import numpy as np
     import torch
@@ -956,7 +1036,22 @@ def _run_heterogeneous_clone_generation(
             torch.cuda.manual_seed_all(seed_int)
 
     max_new_tokens = _compute_max_new_tokens(texts)
-    sub_temp, sub_top_p = _compute_subtalker_params(temperature)
+    eff_temps = [
+        _clamp_temp(item_temps[i]) if (item_temps and i < len(item_temps) and item_temps[i] is not None) else temperature
+        for i in range(len(batch_items))
+    ]
+    eff_top_ps = [
+        _clamp_top_p(item_top_ps[i]) if (item_top_ps and i < len(item_top_ps) and item_top_ps[i] is not None) else top_p
+        for i in range(len(batch_items))
+    ]
+    eff_sub_params = [_compute_subtalker_params(t) for t in eff_temps]
+    eff_sub_temps = [sp[0] for sp in eff_sub_params]
+    eff_sub_top_ps = [sp[1] for sp in eff_sub_params]
+    is_hetero_sampling = len(batch_items) > 1 and (
+        len({round(t, 4) for t in eff_temps}) > 1
+        or len({round(p, 4) for p in eff_top_ps}) > 1
+    )
+    sub_temp, sub_top_p = eff_sub_params[0]
     prompt_cache_hits = 0
     per_item_prompts = []
 
@@ -1009,25 +1104,51 @@ def _run_heterogeneous_clone_generation(
                                 model._tokenize_texts([model._build_ref_text(rt)])[0]
                             )
 
-                    gen_kwargs = model._merge_generate_kwargs(
-                        temperature=temperature,
-                        top_p=top_p,
-                        subtalker_temperature=sub_temp,
-                        subtalker_top_p=sub_top_p,
-                        repetition_penalty=1.05,
-                        do_sample=True,
-                        max_new_tokens=max_new_tokens,
-                    )
-
-                    with _slim_talker_hidden_states(model):
-                        talker_codes_list, _ = model.model.generate(
-                            input_ids=input_ids,
-                            ref_ids=ref_ids,
-                            voice_clone_prompt=voice_clone_prompt_dict,
-                            languages=langs,
-                            non_streaming_mode=True,
-                            **gen_kwargs,
+                    if is_hetero_sampling:
+                        base_kw = model._merge_generate_kwargs(
+                            temperature=1.0,
+                            top_p=1.0,
+                            subtalker_temperature=round(sum(eff_sub_temps) / len(eff_sub_temps), 3),
+                            subtalker_top_p=round(sum(eff_sub_top_ps) / len(eff_sub_top_ps), 3),
+                            repetition_penalty=1.05,
+                            do_sample=True,
+                            max_new_tokens=max_new_tokens,
                         )
+                        eff_top_k = int(base_kw.get("top_k", 50) or 50)
+                        base_kw["top_k"] = 0
+                        dev = next(model.model.parameters()).device
+                        lp = _build_per_row_logits_processor(eff_temps, eff_top_ps, eff_top_k, dev)
+                        with _slim_talker_hidden_states(model), _subtalker_sampling_scope(
+                            eff_sub_temps, eff_sub_top_ps
+                        ):
+                            talker_codes_list, _ = model.model.generate(
+                                input_ids=input_ids,
+                                ref_ids=ref_ids,
+                                voice_clone_prompt=voice_clone_prompt_dict,
+                                languages=langs,
+                                non_streaming_mode=True,
+                                logits_processor=lp,
+                                **base_kw,
+                            )
+                    else:
+                        gen_kwargs = model._merge_generate_kwargs(
+                            temperature=eff_temps[0],
+                            top_p=eff_top_ps[0],
+                            subtalker_temperature=eff_sub_temps[0],
+                            subtalker_top_p=eff_sub_top_ps[0],
+                            repetition_penalty=1.05,
+                            do_sample=True,
+                            max_new_tokens=max_new_tokens,
+                        )
+                        with _slim_talker_hidden_states(model):
+                            talker_codes_list, _ = model.model.generate(
+                                input_ids=input_ids,
+                                ref_ids=ref_ids,
+                                voice_clone_prompt=voice_clone_prompt_dict,
+                                languages=langs,
+                                non_streaming_mode=True,
+                                **gen_kwargs,
+                            )
                     talker_codes_list = list(talker_codes_list)
 
                     # Detect silent truncation (hit max_new_tokens ceiling) and retry ONLY that item once
@@ -1045,10 +1166,10 @@ def _run_heterogeneous_clone_generation(
                                 [per_item_prompts[i]]
                             )
                             retry_kwargs = model._merge_generate_kwargs(
-                                temperature=temperature,
-                                top_p=top_p,
-                                subtalker_temperature=sub_temp,
-                                subtalker_top_p=sub_top_p,
+                                temperature=eff_temps[i],
+                                top_p=eff_top_ps[i],
+                                subtalker_temperature=eff_sub_temps[i],
+                                subtalker_top_p=eff_sub_top_ps[i],
                                 repetition_penalty=1.05,
                                 do_sample=True,
                                 max_new_tokens=retry_tokens,
@@ -1456,6 +1577,8 @@ def _handle_synthesize_batch(msg: dict, stdout) -> None:
 
     raw_items = msg.get("items")
     batch_items: list[tuple[str, str, str, str, str, str | None]] = []
+    item_temps: list[float] = []
+    item_top_ps: list[float] = []
     if isinstance(raw_items, list) and raw_items:
         for entry in raw_items:
             if not isinstance(entry, dict):
@@ -1472,6 +1595,12 @@ def _handle_synthesize_batch(msg: dict, stdout) -> None:
             else:
                 item_anchor = top_anchor_ref
             batch_items.append((text, item_lang, ref_audio, ref_text, item_style, item_anchor))
+            item_temps.append(
+                _clamp_temp(entry["temperature"]) if entry.get("temperature") is not None else temperature
+            )
+            item_top_ps.append(
+                _clamp_top_p(entry["top_p"]) if entry.get("top_p") is not None else top_p
+            )
     else:
         raw_texts = msg.get("texts")
         if not isinstance(raw_texts, list) or not raw_texts:
@@ -1483,6 +1612,8 @@ def _handle_synthesize_batch(msg: dict, stdout) -> None:
             if not text:
                 raise ValueError("synthesize_batch: empty text item in batch")
             batch_items.append((text, default_lang, ref_audio, ref_text, top_style_key, top_anchor_ref))
+            item_temps.append(temperature)
+            item_top_ps.append(top_p)
 
     model = _load_model(stdout)
     wavs, fs, hits = _run_heterogeneous_clone_generation(
@@ -1493,6 +1624,8 @@ def _handle_synthesize_batch(msg: dict, stdout) -> None:
         msg.get("seed"),
         stdout,
         anchor_weight=anchor_weight,
+        item_temps=item_temps,
+        item_top_ps=item_top_ps,
     )
 
     items = []

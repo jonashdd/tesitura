@@ -1917,15 +1917,16 @@ impl StudioApp {
                 .collect();
             let batch_group_keys: Vec<String> = resolved_clips
                 .iter()
-                .map(|c| format!("{}@{}", c.style_key, c.phrase_temp_millis))
+                .map(|c| c.style_key.clone())
                 .collect();
             let char_lens: Vec<usize> = parsed
                 .phrases
                 .iter()
                 .map(|p| p.spoken_text.chars().count())
                 .collect();
-            // Group strictly by (style_key, dynamic_temp) before sorting by char_len and chunking
-            // so NO GPU batch ever mixes different styles or sampling temperatures.
+            // Group strictly by `style_key` before sorting by char_len and chunking:
+            // per-item temperature/top_p ride inside each IPC batch item so narration
+            // and dialogue share GPU batches without losing acting contrast!
             let style_batches = group_indices_by_style_batches(
                 &miss_indices,
                 &batch_group_keys,
