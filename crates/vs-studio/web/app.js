@@ -327,9 +327,13 @@ class VoiceStudioApp {
     this.mainAudio = document.getElementById("main-audio-player");
     this.previewAudio = document.getElementById("preview-audio-player");
     this.progressAudio = new Audio();
-    this.progressPreview = { active: false, nextIndex: 0, waiting: false };
+    this.progressPreview = { active: false, nextIndex: 1, waiting: false };
     this.progressAudio.addEventListener("ended", () => this.advanceProgressPreview());
-    this.progressAudio.addEventListener("error", () => this.stopProgressPreview());
+    this.progressAudio.addEventListener("error", () => {
+      if (this.progressPreview.active) {
+        this.stopProgressPreview();
+      }
+    });
     this.parseDebounce = null;
     this.draftSaveTimer = null;
     this.pollTimer = null;
@@ -1054,20 +1058,30 @@ class VoiceStudioApp {
       const prevBtn = document.getElementById("btn-preview-progress");
       if (prevBtn) {
         const segs = Array.isArray(job.ready_segments) ? job.ready_segments : [];
-        const hasFirst = segs.some((s) => Number(s.index) === 0) || segs.length > 0;
-        prevBtn.hidden = !hasFirst;
+        const readyByIdx = new Set(segs.map((s) => Number(s.index)));
+        // Contiguous prefix strictly starting at phrase #1 (never mid-script!).
+        let contiguous = 0;
+        while (readyByIdx.has(contiguous + 1)) {
+          contiguous += 1;
+        }
+        prevBtn.hidden = contiguous === 0 && !this.progressPreview.active;
+        if (this.progressPreview.active && this.progressPreview.waiting) {
+          const nextSeg = segs.find((s) => Number(s.index) === this.progressPreview.nextIndex);
+          if (nextSeg) {
+            this.progressPreview.waiting = false;
+            this.progressAudio.src = nextSeg.audio_url;
+            this.progressAudio.play().catch(() => this.stopProgressPreview());
+          }
+        }
         if (this.progressPreview.active) {
           prevBtn.classList.add("playing");
           prevBtn.textContent = this.progressPreview.waiting
-            ? "⏸ Esperando..."
-            : `⏹ Avance (#${this.progressPreview.nextIndex})`;
+            ? `⏸ Esperando #${this.progressPreview.nextIndex}...`
+            : `⏹ Avance (#${this.progressPreview.nextIndex}/${job.total_phrases || contiguous})`;
         } else {
           prevBtn.classList.remove("playing");
-          prevBtn.textContent = `▶ Escuchar avance (${segs.length}/${job.total_phrases || segs.length})`;
+          prevBtn.textContent = `▶ Escuchar avance (${contiguous}/${job.total_phrases || contiguous})`;
         }
-      }
-      if (this.progressPreview.active && this.progressPreview.waiting) {
-        this.tryResumeProgressPreview();
       }
       return;
     }
@@ -1810,15 +1824,14 @@ class VoiceStudioApp {
       return;
     }
     const job = this.state.activeJob;
-    const segs = (job && Array.isArray(job.ready_segments)) ? job.ready_segments : [];
-    if (!segs.length) return;
-    // Start at the lowest ready phrase index in order (usually #0).
-    const sorted = [...segs].sort((a, b) => Number(a.index) - Number(b.index));
-    const startIdx = Number(sorted[0].index);
+    const segs = job && Array.isArray(job.ready_segments) ? job.ready_segments : [];
+    // ALWAYS start strictly from phrase #1 (never jump into the middle of the script).
+    const firstSeg = segs.find((s) => Number(s.index) === 1);
+    if (!firstSeg) return;
     if (!this.mainAudio.paused) this.mainAudio.pause();
     if (!this.previewAudio.paused) this.previewAudio.pause();
-    this.progressPreview = { active: true, nextIndex: startIdx, waiting: false };
-    this.playProgressSegment(sorted[0]);
+    this.progressPreview = { active: true, nextIndex: 1, waiting: false };
+    this.playProgressSegment(firstSeg);
     this.renderDock();
   }
 
@@ -1827,20 +1840,15 @@ class VoiceStudioApp {
     this.progressPreview.nextIndex = Number(seg.index);
     this.progressAudio.src = seg.audio_url;
     this.progressAudio.play().catch(() => {
-      this.stopProgressPreview();
+      if (this.progressPreview.active) this.stopProgressPreview();
     });
   }
 
   advanceProgressPreview() {
     if (!this.progressPreview.active) return;
     this.progressPreview.nextIndex += 1;
-    this.tryResumeProgressPreview();
-  }
-
-  tryResumeProgressPreview() {
-    if (!this.progressPreview.active) return;
     const job = this.state.activeJob;
-    const segs = (job && Array.isArray(job.ready_segments)) ? job.ready_segments : [];
+    const segs = job && Array.isArray(job.ready_segments) ? job.ready_segments : [];
     const nextSeg = segs.find((s) => Number(s.index) === this.progressPreview.nextIndex);
     if (nextSeg) {
       this.playProgressSegment(nextSeg);
@@ -1851,13 +1859,15 @@ class VoiceStudioApp {
   }
 
   stopProgressPreview() {
-    this.progressPreview = { active: false, nextIndex: 0, waiting: false };
+    const wasActive = this.progressPreview.active;
+    this.progressPreview = { active: false, nextIndex: 1, waiting: false };
+    if (!wasActive && !this.progressAudio.hasAttribute("src")) return;
     try {
       this.progressAudio.pause();
+      // Never call .load() after removing src: Chromium dispatches an error event that would loop.
       this.progressAudio.removeAttribute("src");
-      this.progressAudio.load();
     } catch (_) {}
-    if (this.state.activeJob) this.renderDock();
+    if (wasActive && this.state.activeJob) this.renderDock();
   }
 
   async handleCancelJob() {

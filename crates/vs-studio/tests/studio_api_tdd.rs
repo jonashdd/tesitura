@@ -117,7 +117,7 @@ async fn full_axum_studio_workflow_ui_doctor_voices_evict_and_audio_security() {
     assert_eq!(res_html.status(), StatusCode::OK);
     let html_bytes = to_bytes(res_html.into_body(), 1024 * 1024).await.unwrap();
     let html_str = String::from_utf8_lossy(&html_bytes);
-    assert!(html_str.contains("VoiceStudio"));
+    assert!(html_str.contains("Tesitura"));
 
     // 2. Doctor endpoint (no omnivoice_cpp dead field)
     let res_doc = router
@@ -2092,16 +2092,16 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
     }
     assert_eq!(done["status"], "completed", "got {done}");
 
-    // Verify GPU batches are strictly style-pure (never mixing different styles in one batch)
-    // and sorted by (style_key, char_len): [amused] | [default, default] | [dramatic] | [whisper]
+    // Verify GPU batches are strictly style-pure and ordered by earliest phrase index
+    // so phrase #1 arrives first for progressive playback: [default, default] | [dramatic] | [whisper] | [amused]
     let batches = qwen_spy.batches.lock().unwrap();
     assert_eq!(
         batches.len(),
         4,
-        "5 phrases across 4 styles (1 amused, 2 default, 1 dramatic, 1 whisper) must run in 4 style-pure batches"
+        "5 phrases across 4 styles (2 default, 1 dramatic, 1 whisper, 1 amused) must run in 4 style-pure batches"
     );
-    assert_eq!(batches[0].len(), 1);
-    assert_eq!(batches[1].len(), 2);
+    assert_eq!(batches[0].len(), 2);
+    assert_eq!(batches[1].len(), 1);
     assert_eq!(batches[2].len(), 1);
     assert_eq!(batches[3].len(), 1);
 
@@ -2114,11 +2114,11 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
             .to_string_lossy()
             .into_owned()
     };
-    assert_eq!(ref_name(&batches[0][0]), "style_amused.wav");
-    assert_eq!(ref_name(&batches[1][0]), "style_default.wav");
-    assert_eq!(ref_name(&batches[1][1]), "style_default.wav");
-    assert_eq!(ref_name(&batches[2][0]), "style_dramatic.wav");
-    assert_eq!(ref_name(&batches[3][0]), "style_whisper.wav");
+    assert_eq!(ref_name(&batches[0][0]), "style_default.wav");
+    assert_eq!(ref_name(&batches[0][1]), "style_default.wav");
+    assert_eq!(ref_name(&batches[1][0]), "style_dramatic.wav");
+    assert_eq!(ref_name(&batches[2][0]), "style_whisper.wav");
+    assert_eq!(ref_name(&batches[3][0]), "style_amused.wav");
 
     // Verify phrases_json records resolved_style & resolved_reaction for the Acting Breakdown UI!
     let saved_phrases: Vec<serde_json::Value> =

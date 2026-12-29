@@ -593,6 +593,9 @@ pub fn group_indices_by_style_batches(
             batches.push(chunk.to_vec());
         }
     }
+    // Execute whichever batch contains the earliest phrase index first (so phrase #1
+    // arrives in Batch 1 for in-order progressive playback while preserving char_len pairing).
+    batches.sort_by_key(|b| b.iter().copied().min().unwrap_or(usize::MAX));
     batches
 }
 

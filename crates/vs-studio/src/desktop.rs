@@ -18,7 +18,7 @@ mod win {
     use crate::api::build_router;
     use crate::app::StudioApp;
 
-    const WINDOW_TITLE: &str = "VoiceStudio";
+    const WINDOW_TITLE: &str = "Tesitura";
     const SINGLE_INSTANCE_MUTEX: &str = "Local\\VoiceStudioDesktopSingleInstance";
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const SW_RESTORE: i32 = 9;
@@ -95,7 +95,7 @@ mod win {
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("voicestudio_export.wav");
+            .unwrap_or("tesitura_export.wav");
         let target = dir.join(filename);
         if !target.exists() {
             return target;
@@ -103,7 +103,7 @@ mod win {
         let stem = Path::new(filename)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("voicestudio_export");
+            .unwrap_or("tesitura_export");
         let ext = Path::new(filename)
             .extension()
             .and_then(|e| e.to_str())

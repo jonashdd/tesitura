@@ -42,7 +42,7 @@ fn show_error_dialog(message: &str) {
     }
     const MB_ICONERROR: u32 = 0x0000_0010;
     let text: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
-    let title: Vec<u16> = OsStr::new("VoiceStudio").encode_wide().chain(Some(0)).collect();
+    let title: Vec<u16> = OsStr::new("Tesitura").encode_wide().chain(Some(0)).collect();
     unsafe {
         MessageBoxW(0, text.as_ptr(), title.as_ptr(), MB_ICONERROR);
     }

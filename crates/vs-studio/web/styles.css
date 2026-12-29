@@ -115,30 +115,17 @@ button, input, select, textarea {
 .brand-mark {
   display: inline-flex;
   align-items: center;
-  gap: 2.5px;
-  height: 20px;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
 }
 
-.brand-mark span {
+.brand-mark svg {
   display: block;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--ink);
-}
-
-.brand-mark span:nth-child(1) {
-  height: 9px;
-  opacity: 0.65;
-}
-
-.brand-mark span:nth-child(2) {
-  height: 18px;
-  background: var(--signal);
-}
-
-.brand-mark span:nth-child(3) {
-  height: 12px;
-  opacity: 0.85;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
 }
 
 .brand-copy {
