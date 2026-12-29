@@ -1,0 +1,34 @@
+{
+  "id": "terror",
+  "name": "Terror / misterio",
+  "aliases": ["miedo", "horror", "misterio", "suspenso", "escalofrio"],
+  "description": "Narración de miedo o misterio: arranca con calma inquietante, construye tensión con pausas y respiraciones, y desemboca en un golpe final bajo o susurrado.",
+  "language_hint": "es",
+  "detection": {
+    "keywords": ["miedo", "terror", "horror", "sombra", "sombras", "oscuridad", "fantasma", "monstruo", "susurro", "susurra", "noche", "medianoche", "muerto", "muerte", "sangre", "grito", "escalofrio", "espeluznante", "embrujado", "maldito", "pesadilla", "pasos", "sotano", "atico", "velas", "espejo", "reflejo", "temblor", "helado", "criatura", "demonio", "alma", "ataud", "cementerio", "acechando", "leyenda", "ruido", "detras"],
+    "patterns": ["no mires", "a las \\d+", "si (escuchas|ves|oyes)", "dicen que", "nadie (sabe|sale|volvio|sobrevivio)", "cuenta regresiva", "ultima vez", "puerta se (abrio|cerro)"]
+  },
+  "target_wpm": [135, 155],
+  "loudness_lufs": -14.4,
+  "true_peak_db": -1.0,
+  "default_engine": "voxcpm2",
+  "fallback_engine": "omnivoice",
+  "default_pause_ms": 450,
+  "hook_pause_ms": 650,
+  "min_pause_ms": 220,
+  "max_pause_ms": 1200,
+  "allowed_reactions": ["breath", "sigh", "laugh"],
+  "allows_whisper": true,
+  "default_direction_en": "low, tense, suspenseful narration, deliberate pace",
+  "delivery_brief": "Voz baja y contenida; arrancá calmado para atrapar, subí la tensión de a poco, usá pausas largas antes de las revelaciones y susurrá el golpe final. Nada de risas ni exageraciones.",
+  "llm_guidance": [
+    "El hook (primer segmento) va con calma inquietante, no grites: engancha bajando la voz.",
+    "Reservá 'whisper' para 1-2 segmentos de revelación o del cierre; nunca susurres todo.",
+    "Usá 'breath' como máximo en 1 segmento, justo antes del giro o del momento de máxima tensión.",
+    "Usá 'sigh' con moderación (0-1 veces) y solo si el texto lo pide.",
+    "Pausas largas (450-900 ms) antes del giro y del remate; dentro de la escalada 250-500 ms.",
+    "Marcá 'slow' en frases con puntos suspensivos o en el remate; énfasis en 1-2 palabras clave por segmento.",
+    "La emoción debe escalar: calm -> tense -> afraid -> mysterious/tense; el último segmento cierra seco."
+  ],
+  "reference_hint": "Grabá una referencia de 8-15 s en tono bajo, pausado y con suspenso real (no plana): el clon imita la entrega."
+}

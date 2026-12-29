@@ -1,0 +1,16 @@
+[package]
+name = "vs-adapters"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vs-domain = { path = "../vs-domain" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tempfile.workspace = true

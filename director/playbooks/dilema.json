@@ -1,0 +1,34 @@
+{
+  "id": "dilema",
+  "name": "Dilema / drama moral",
+  "aliases": ["drama", "historia", "moral", "unminuto", "escalada"],
+  "description": "Narración de un dilema o condena imposible: gancho directo, escalada de reglas y consecuencias, quiebre y giro irónico. Ritmo dramático controlado.",
+  "language_hint": "es",
+  "detection": {
+    "keywords": ["dilema", "elegir", "elegirias", "elegir\u00edas", "escenario", "imagina", "hipotetico", "hipot\u00e9tico", "prisionero", "preso", "boton", "bot\u00f3n", "dos opciones", "decision", "decisi\u00f3n", "moral", "culpa", "inocente", "castigo", "condena", "trampa", "reglas", "juez", "juicio", "contrato", "apuesta", "sacrificio", "familia", "amigo", "secreto", "monedas", "isla", "celda"],
+    "patterns": ["que (harias|elegirias)", "qu\u00e9 (har\u00edas|elegir\u00edas)", "imagina que", "tienes que elegir", "ten\u00e9s que elegir", "solo (puedes|podes|pod\u00e9s)", "una (regla|condicion|condici\u00f3n)", "durante \\d+ (dias|d\u00edas|anos|a\u00f1os|horas)", "cada (dia|d\u00eda)"]
+  },
+  "target_wpm": [148, 162],
+  "loudness_lufs": -14.4,
+  "true_peak_db": -1.0,
+  "default_engine": "voxcpm2",
+  "fallback_engine": "omnivoice",
+  "default_pause_ms": 320,
+  "hook_pause_ms": 450,
+  "min_pause_ms": 150,
+  "max_pause_ms": 850,
+  "allowed_reactions": ["breath", "sigh", "laugh"],
+  "allows_whisper": false,
+  "default_direction_en": "dramatic storytelling, tense and deliberate, building moral tension",
+  "delivery_brief": "Narración dramática y clara: hook directo como hecho físico, escalada con ritmo firme y pausas que dejan pensar, quiebre con más tensión y remate corto e irónico.",
+  "llm_guidance": [
+    "Hook como hecho consumado, con tensión contenida (tense, intensidad 0.6-0.8).",
+    "Escalada: alterná tense y curious; subí intensidad de a poco.",
+    "Pausa de 300-500 ms entre reglas o consecuencias; 550-750 ms antes del quiebre.",
+    "Una microrespiración 'breath' justo antes del giro (posición ~65-80% del guion) para que el golpe entre limpio; máximo 1.",
+    "Énfasis en cifras, tiempos y la palabra que define la trampa (1-2 por segmento).",
+    "El giro va con surprised o tense; el remate final, corto y seco (calm/amused), sin susurro.",
+    "Ritmo general 148-162 WPM: no apures con 'fast'; 'slow' solo en el hook o el giro."
+  ],
+  "reference_hint": "Referencia de 8-15 s con voz de narrador de historias: clara, con peso dramático y sin apuro."
+}

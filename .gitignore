@@ -1,0 +1,38 @@
+# Rust build artifacts & binaries
+/target/
+*.exe
+*.pdb
+
+# Python environments & caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local runtime, models & heavy engine virtualenvs
+/models/
+/runtime/
+/data/engines/
+/data/media_tools/
+/data/outputs/
+/data/preview/
+/data/dub_jobs/
+/data/studio_projects/
+/data/studio_smoke_plan/
+/data/webview2/
+
+# Personal voice recordings & local databases
+/data/studio.db*
+/data/omnivoice.db*
+/data/omnivoice.log
+/data/*.json
+/data/.runtime.lock
+/data/voices_custom/
+/data/voices_packs/
+
+# Misc / OS / secrets
+.env
+.env.*
+Thumbs.db
+.DS_Store
+*.log

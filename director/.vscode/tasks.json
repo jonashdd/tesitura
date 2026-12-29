@@ -1,0 +1,54 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "VoiceStudio: iniciar backend",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-backend.ps1",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "VoiceStudio: detener backend",
+      "type": "shell",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-backend.ps1",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "voice-director: doctor",
+      "type": "shell",
+      "command": "python -m voice_director doctor",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "voice-director: tests",
+      "type": "shell",
+      "command": "python -m unittest discover -s tests -v",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "voice-director: plan terror (sin render)",
+      "type": "shell",
+      "command": "python -m voice_director run examples/terror_la_casa.txt --title \"La casa de la esquina\" --out out/demo_terror --skip-render --director heuristic",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "voice-director: plan animado (sin render)",
+      "type": "shell",
+      "command": "python -m voice_director run examples/animado_manta.txt --title \"La manta imposible\" --out out/demo_animado --skip-render --director heuristic",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    },
+    {
+      "label": "voice-director: plan curiosidad (sin render)",
+      "type": "shell",
+      "command": "python -m voice_director run examples/curiosidad_cerebro.txt --title \"Tu cerebro en modo ahorro\" --out out/demo_curiosidad --skip-render --director heuristic",
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "dedicated" }
+    }
+  ]
+}

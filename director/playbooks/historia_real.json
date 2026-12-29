@@ -1,0 +1,33 @@
+{
+  "id": "historia_real",
+  "name": "Historia real / documental",
+  "aliases": ["documental", "real", "cronica", "crónica", "biografia"],
+  "description": "Relato de un hecho real: tono de cronista, preciso y envolvente, con ritmo medio, pausas para ubicar al oyente y emoción contenida en el clímax.",
+  "language_hint": "es",
+  "detection": {
+    "keywords": ["historia real", "real", "ocurrio", "ocurri\u00f3", "paso", "pas\u00f3", "guerra", "pais", "pa\u00eds", "ciudad", "presidente", "rey", "inventor", "descubrio", "descubri\u00f3", "record", "r\u00e9cord", "tragedia", "sobrevivio", "sobrevivi\u00f3", "rescato", "rescat\u00f3", "policia", "polic\u00eda", "juicio", "siglo", "documento", "archivo", "verdad", "texto", "carta", "barco", "avion", "avi\u00f3n", "tren", "incendio", "accidente"],
+    "patterns": ["en \\d{4}", "hace \\d+ anos", "hace \\d+ a\u00f1os", "la historia (de|del)", "ocurrio en", "ocurri\u00f3 en", "un dia de", "un d\u00eda de", "segun los registros", "seg\u00fan los registros"]
+  },
+  "target_wpm": [158, 180],
+  "loudness_lufs": -14.2,
+  "true_peak_db": -1.0,
+  "default_engine": "voxcpm2",
+  "fallback_engine": "omnivoice",
+  "default_pause_ms": 280,
+  "hook_pause_ms": 420,
+  "min_pause_ms": 140,
+  "max_pause_ms": 750,
+  "allowed_reactions": ["breath", "sigh", "laugh"],
+  "allows_whisper": false,
+  "default_direction_en": "documentary storyteller, grounded and vivid, measured pace with quiet intensity",
+  "delivery_brief": "Voz de cronista: precisa, cercana y envolvente. Ritmo medio, emoción contenida que crece en el clímax y se asienta en un cierre reflexivo.",
+  "llm_guidance": [
+    "Empezá con curiosidad o tensión baja (curious/tense, 0.4-0.6), como quien cuenta un hecho comprobado.",
+    "Subí a surprised o afraid en el momento de máxima tensión del relato y cerrá con calm o melancholic.",
+    "Pausas de 180-350 ms; 400-600 ms después del hook y antes del clímax.",
+    "Énfasis en fechas, lugares y cifras (1-2 por segmento).",
+    "Sin susurros; 'sigh' o 'breath' como máximo una vez en todo el guion y solo si suma.",
+    "Ritmo parejo de cronista: 'slow' solo en una fecha o frase clave; 'fast' casi nunca."
+  ],
+  "reference_hint": "Referencia de 8-15 s con tono de documental: clara, seria y ligeramente narrativa."
+}

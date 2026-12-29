@@ -1,0 +1,33 @@
+{
+  "id": "curiosidad",
+  "name": "Dato curioso / educativo",
+  "aliases": ["dato", "curiosidades", "educativo", "ciencia", "sabias que"],
+  "description": "Narración clara de datos curiosos o explicaciones: tono curioso y seguro, ritmo medio, énfasis en cifras y en la revelación del dato.",
+  "language_hint": "es",
+  "detection": {
+    "keywords": ["sabias", "sab\u00edas", "dato", "curiosidad", "ciencia", "cerebro", "espacio", "universo", "porcentaje", "estudio", "cientificos", "cient\u00edficos", "descubrieron", "bacteria", "oceano", "oc\u00e9ano", "planeta", "tierra", "agujero negro", "cuerpo humano", "millones", "anos", "a\u00f1os", "resulta", "en realidad", "funciona", "historia", "invento", "inventaron"],
+    "patterns": ["sabias que", "sab\u00edas que", "por que", "por qu\u00e9", "como funciona", "c\u00f3mo funciona", "resulta que", "\\d+\\s?%", "de cada \\d+", "en realidad", "la razon es", "la raz\u00f3n es"]
+  },
+  "target_wpm": [155, 178],
+  "loudness_lufs": -14.4,
+  "true_peak_db": -1.0,
+  "default_engine": "voxcpm2",
+  "fallback_engine": "omnivoice",
+  "default_pause_ms": 280,
+  "hook_pause_ms": 420,
+  "min_pause_ms": 140,
+  "max_pause_ms": 700,
+  "allowed_reactions": ["breath", "sigh", "laugh"],
+  "allows_whisper": false,
+  "default_direction_en": "clear, curious, engaging educational narration, confident and warm",
+  "delivery_brief": "Tono curioso y seguro, como quien te cuenta un dato increíble: ritmo medio parejo, pausa breve antes de la revelación, cifras bien marcadas y cierre con satisfacción.",
+  "llm_guidance": [
+    "Empezá con curiosidad (curious) y subí a surprised/excited en la revelación del dato.",
+    "Pausa breve (350-500 ms) después del hook y antes de la gran revelación; el resto 180-320 ms.",
+    "Énfasis obligatorio en la cifra o dato clave del segmento (1-2 palabras).",
+    "Ritmo medio: 'slow' solo para una comparación o idea difícil; 'fast' casi nunca.",
+    "Sin susurros. 'breath' o 'sigh' solo si aportan naturalidad (máximo 1 en todo el guion).",
+    "Cierre con satisfacción o sorpresa, no con misterio."
+  ],
+  "reference_hint": "Referencia de 8-15 s clara, con sonrisa leve y una entonación de 'dato sorprendente'."
+}

@@ -1,0 +1,34 @@
+{
+  "id": "animado",
+  "name": "Animado / energético",
+  "aliases": ["energetico", "rapido", "divertido", "comedia", "shorts", "entretenimiento"],
+  "description": "Narración rápida y divertida para shorts animados: energía pareja de principio a fin, cero silencios muertos, énfasis en acciones y remates, alguna risa cómplice.",
+  "language_hint": "es",
+  "detection": {
+    "keywords": ["increible", "brutal", "locura", "explotó", "explot\u00f3", "voló", "vol\u00f3", "gigante", "epico", "épico", "legendario", "diversion", "diversi\u00f3n", "risas", "chiste", "broma", "reto", "truco", "trucos", "hack", "fiesta", "bailar", "baile", "saltar", "salto", "corre", "carrera", "velocidad", "turbo", "bestia", "sorpresa", "wow", "ganó", "gan\u00f3", "ganador", "premio", "millonario", "jaja", "jajaja", "snuggie", "manta", "absurdo", "ridiculo", "rid\u00edculo"],
+    "patterns": ["jajaj", "no vas a creer", "mira esto", "en \\d+ segundos", "y entonces", "de repente", "obvio", "literalmente", "pero espera"]
+  },
+  "target_wpm": [205, 230],
+  "loudness_lufs": -14.1,
+  "true_peak_db": -1.0,
+  "default_engine": "voxcpm2",
+  "fallback_engine": "omnivoice",
+  "default_pause_ms": 120,
+  "hook_pause_ms": 160,
+  "min_pause_ms": 60,
+  "max_pause_ms": 320,
+  "allowed_reactions": ["laugh", "breath", "sigh"],
+  "allows_whisper": false,
+  "default_direction_en": "fast, energetic, playful storytelling, animated delivery",
+  "delivery_brief": "Narración veloz y pareja, con sonrisa en la voz, energía alta constante y remates marcados. La voz arranca en el primer instante, sin silencios entre frases.",
+  "llm_guidance": [
+    "Arrancá con energía alta desde el primer segmento (el hook no espera).",
+    "Emoción dominante: excited, happy o amused con intensidad 0.7-1.0; alterná para no sonar monótono.",
+    "Pausas cortas (80-180 ms); nunca pauses largas ni dramáticas.",
+    "Marcá 'fast' en segmentos con acciones o exclamaciones; no uses 'slow' salvo un remate irónico puntual.",
+    "Una risa 'laugh' solo si el texto tiene jaja/risas o un chiste claro; máximo 1-2 en todo el guion.",
+    "Énfasis en números, acciones y la palabra del remate (1-2 por segmento).",
+    "Prohibido 'whisper' y 'breath' dramático."
+  ],
+  "reference_hint": "Referencia de 8-15 s hablando rápido, sonriendo y con energía sostenida; sin pausas largas."
+}
