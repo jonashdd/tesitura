@@ -154,6 +154,13 @@ impl QualityMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadySegment {
+    pub index: usize,
+    pub audio_url: String,
+    pub duration_sec: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationJob {
     pub job_id: String,
     pub status: JobStatus,
@@ -165,6 +172,8 @@ pub struct GenerationJob {
     pub prompt_cache_hits: usize,
     #[serde(default)]
     pub rolling_hits: usize,
+    #[serde(default)]
+    pub ready_segments: Vec<ReadySegment>,
     pub current_tag: Option<String>,
     pub percent: u8,
     pub speech: Option<SpeechRecord>,
@@ -1536,6 +1545,7 @@ impl StudioApp {
             synthesized_count: 0,
             prompt_cache_hits: 0,
             rolling_hits: 0,
+            ready_segments: Vec::new(),
             current_tag: None,
             percent: 2,
             speech: None,
@@ -1937,7 +1947,8 @@ impl StudioApp {
             let mut synth_done = 0usize;
 
             let synth_res: Result<bool, DomainError> = (|| {
-                // Copy all cache hits immediately
+                // Copy all cache hits immediately and publish them for progressive playback
+                let mut hit_ready = Vec::new();
                 for (phrase, (cached_wav, is_hit, _)) in
                     parsed.phrases.iter().zip(plan_entries.iter())
                 {
@@ -1946,7 +1957,19 @@ impl StudioApp {
                         let wav_path = seg_dir.join(format!("seg_{:03}.wav", phrase.index));
                         fs::copy(cached_wav, &wav_path)
                             .map_err(|e| DomainError::Io(e.to_string()))?;
+                        let dur = vs_domain::audio_prep::wav_duration_seconds(&wav_path).unwrap_or(0.0) as f32;
+                        hit_ready.push(ReadySegment {
+                            index: phrase.index,
+                            audio_url: format!("/api/audio/speeches/{speech_id}/segments/seg_{:03}.wav", phrase.index),
+                            duration_sec: dur,
+                        });
                     }
+                }
+                if !hit_ready.is_empty() {
+                    self.update_job(job_id, |j| {
+                        j.ready_segments.extend(hit_ready);
+                        j.ready_segments.sort_by_key(|s| s.index);
+                    });
                 }
 
                 // Synthesize cache-miss phrases/takes in homogeneous same-style GPU batches of `batch_size`
@@ -2029,6 +2052,7 @@ impl StudioApp {
                         )));
                     }
 
+                    let mut batch_ready = Vec::with_capacity(chunk_indices.len());
                     for (&idx, out) in chunk_indices.iter().zip(outputs.iter()) {
                         let phrase = &parsed.phrases[idx];
                         let (cached_wav, _, _) = &plan_entries[idx];
@@ -2037,6 +2061,11 @@ impl StudioApp {
                         wrote_new_cache = true;
                         fs::copy(cached_wav, &wav_path)
                             .map_err(|e| DomainError::Io(e.to_string()))?;
+                        batch_ready.push(ReadySegment {
+                            index: phrase.index,
+                            audio_url: format!("/api/audio/speeches/{speech_id}/segments/seg_{:03}.wav", phrase.index),
+                            duration_sec: out.duration_sec,
+                        });
                         synth_done += 1;
                     }
 
@@ -2047,6 +2076,8 @@ impl StudioApp {
                     self.update_job(job_id, |j| {
                         j.synthesized_count = synth_done;
                         j.prompt_cache_hits = pc_hits_delta;
+                        j.ready_segments.extend(batch_ready);
+                        j.ready_segments.sort_by_key(|s| s.index);
                     });
                 }
 

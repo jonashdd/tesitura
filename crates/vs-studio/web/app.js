@@ -326,6 +326,10 @@ class VoiceStudioApp {
 
     this.mainAudio = document.getElementById("main-audio-player");
     this.previewAudio = document.getElementById("preview-audio-player");
+    this.progressAudio = new Audio();
+    this.progressPreview = { active: false, nextIndex: 0, waiting: false };
+    this.progressAudio.addEventListener("ended", () => this.advanceProgressPreview());
+    this.progressAudio.addEventListener("error", () => this.stopProgressPreview());
     this.parseDebounce = null;
     this.draftSaveTimer = null;
     this.pollTimer = null;
@@ -1047,9 +1051,29 @@ class VoiceStudioApp {
         `${job.phase || "Sintetizando..."}${cacheNote}`;
       document.getElementById("dock-percent-text").textContent = `${job.percent || 0}%`;
       document.getElementById("dock-progress-fill").style.width = `${job.percent || 0}%`;
+      const prevBtn = document.getElementById("btn-preview-progress");
+      if (prevBtn) {
+        const segs = Array.isArray(job.ready_segments) ? job.ready_segments : [];
+        const hasFirst = segs.some((s) => Number(s.index) === 0) || segs.length > 0;
+        prevBtn.hidden = !hasFirst;
+        if (this.progressPreview.active) {
+          prevBtn.classList.add("playing");
+          prevBtn.textContent = this.progressPreview.waiting
+            ? "⏸ Esperando..."
+            : `⏹ Avance (#${this.progressPreview.nextIndex})`;
+        } else {
+          prevBtn.classList.remove("playing");
+          prevBtn.textContent = `▶ Escuchar avance (${segs.length}/${job.total_phrases || segs.length})`;
+        }
+      }
+      if (this.progressPreview.active && this.progressPreview.waiting) {
+        this.tryResumeProgressPreview();
+      }
       return;
     }
 
+    const prevBtn = document.getElementById("btn-preview-progress");
+    if (prevBtn) prevBtn.hidden = true;
     progBox.hidden = true;
     playerBox.hidden = false;
 
@@ -1780,7 +1804,64 @@ class VoiceStudioApp {
     }
   }
 
+  toggleProgressPreview() {
+    if (this.progressPreview.active) {
+      this.stopProgressPreview();
+      return;
+    }
+    const job = this.state.activeJob;
+    const segs = (job && Array.isArray(job.ready_segments)) ? job.ready_segments : [];
+    if (!segs.length) return;
+    // Start at the lowest ready phrase index in order (usually #0).
+    const sorted = [...segs].sort((a, b) => Number(a.index) - Number(b.index));
+    const startIdx = Number(sorted[0].index);
+    if (!this.mainAudio.paused) this.mainAudio.pause();
+    if (!this.previewAudio.paused) this.previewAudio.pause();
+    this.progressPreview = { active: true, nextIndex: startIdx, waiting: false };
+    this.playProgressSegment(sorted[0]);
+    this.renderDock();
+  }
+
+  playProgressSegment(seg) {
+    this.progressPreview.waiting = false;
+    this.progressPreview.nextIndex = Number(seg.index);
+    this.progressAudio.src = seg.audio_url;
+    this.progressAudio.play().catch(() => {
+      this.stopProgressPreview();
+    });
+  }
+
+  advanceProgressPreview() {
+    if (!this.progressPreview.active) return;
+    this.progressPreview.nextIndex += 1;
+    this.tryResumeProgressPreview();
+  }
+
+  tryResumeProgressPreview() {
+    if (!this.progressPreview.active) return;
+    const job = this.state.activeJob;
+    const segs = (job && Array.isArray(job.ready_segments)) ? job.ready_segments : [];
+    const nextSeg = segs.find((s) => Number(s.index) === this.progressPreview.nextIndex);
+    if (nextSeg) {
+      this.playProgressSegment(nextSeg);
+    } else {
+      this.progressPreview.waiting = true;
+    }
+    this.renderDock();
+  }
+
+  stopProgressPreview() {
+    this.progressPreview = { active: false, nextIndex: 0, waiting: false };
+    try {
+      this.progressAudio.pause();
+      this.progressAudio.removeAttribute("src");
+      this.progressAudio.load();
+    } catch (_) {}
+    if (this.state.activeJob) this.renderDock();
+  }
+
   async handleCancelJob() {
+    this.stopProgressPreview();
     const jobId = this.state.activeJobId;
     if (!jobId) return;
     const cancelBtn = document.getElementById("btn-cancel-job");
@@ -1814,6 +1895,7 @@ class VoiceStudioApp {
         this.renderDock();
 
         if (job.status === "completed") {
+          this.stopProgressPreview();
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           const btn = document.getElementById("btn-generate-speech");
@@ -1838,6 +1920,7 @@ class VoiceStudioApp {
           this.renderHistoryTab();
           this.pollVramOnly();
         } else if (job.status === "cancelled") {
+          this.stopProgressPreview();
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           this.state.activeJob = null;
@@ -1847,6 +1930,7 @@ class VoiceStudioApp {
           this.pollVramOnly();
           showToast("Generación cancelada", "info");
         } else if (job.status === "failed") {
+          this.stopProgressPreview();
           clearInterval(this.pollTimer);
           this.state.activeJobId = null;
           this.state.activeJob = null;
@@ -2618,6 +2702,12 @@ class VoiceStudioApp {
     document.getElementById("btn-cancel-job").addEventListener("click", () => {
       this.handleCancelJob();
     });
+    const prevProgBtn = document.getElementById("btn-preview-progress");
+    if (prevProgBtn) {
+      prevProgBtn.addEventListener("click", () => {
+        this.toggleProgressPreview();
+      });
+    }
 
     // Voice pill dropdown, inspector voice preview & picker modal
     document.getElementById("btn-voice-pill").addEventListener("click", (e) => {
