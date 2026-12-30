@@ -597,6 +597,7 @@ impl McpBackend {
             keep_warm,
             continuous_take: true,
             reaction_sfx: true,
+            normalize_text: true,
             voxcpm_mode: None,
             denoise: false,
         };

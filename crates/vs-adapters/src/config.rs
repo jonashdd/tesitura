@@ -18,7 +18,9 @@ pub struct StudioPaths {
     pub qwen3_python: PathBuf,
     pub qwen3_worker_script: PathBuf,
     pub qwen3_lora_trainer_script: PathBuf,
+    pub qwen3_voice_design_script: PathBuf,
     pub qwen3_snapshot_dir: Option<PathBuf>,
+    pub qwen3_voice_design_snapshot_dir: Option<PathBuf>,
     pub voxcpm2_python: PathBuf,
     pub voxcpm2_sidecar_script: PathBuf,
     pub voxcpm2_fast_worker_active: bool,
@@ -49,6 +51,49 @@ fn find_qwen3_snapshot(models_dir: &Path) -> Option<PathBuf> {
     for root in search_roots {
         let snaps_root = root
             .join("models--Qwen--Qwen3-TTS-12Hz-1.7B-Base")
+            .join("snapshots");
+        let Ok(entries) = fs::read_dir(snaps_root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let has_cfg = dir.join("config.json").is_file();
+            let has_weights =
+                dir.join("model.safetensors").is_file() || dir.join("pytorch_model.bin").is_file();
+            if has_cfg && has_weights {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+fn find_qwen3_voice_design_snapshot(models_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("QWEN3_VOICE_DESIGN_MODEL") {
+        let p = PathBuf::from(explicit);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+
+    let mut search_roots = vec![models_dir.to_path_buf()];
+    if let Ok(user_profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let hf_hub = PathBuf::from(user_profile)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub");
+        if !search_roots.contains(&hf_hub) {
+            search_roots.push(hf_hub);
+        }
+    }
+
+    for root in search_roots {
+        let snaps_root = root
+            .join("models--Qwen--Qwen3-TTS-12Hz-1.7B-VoiceDesign")
             .join("snapshots");
         let Ok(entries) = fs::read_dir(snaps_root) else {
             continue;
@@ -208,7 +253,9 @@ impl StudioPaths {
             .join("python.exe");
         let qwen3_worker_script = studio_root.join("workers").join("qwen3_tts_worker.py");
         let qwen3_lora_trainer_script = studio_root.join("workers").join("qwen3_lora_trainer.py");
+        let qwen3_voice_design_script = studio_root.join("workers").join("qwen3_voice_design.py");
         let qwen3_snapshot_dir = find_qwen3_snapshot(&models_dir);
+        let qwen3_voice_design_snapshot_dir = find_qwen3_voice_design_snapshot(&models_dir);
 
         let voxcpm2_python = find_voxcpm2_python(&studio_root, &data_dir);
         let fast_worker_script = studio_root
@@ -266,7 +313,9 @@ impl StudioPaths {
             qwen3_python,
             qwen3_worker_script,
             qwen3_lora_trainer_script,
+            qwen3_voice_design_script,
             qwen3_snapshot_dir,
+            qwen3_voice_design_snapshot_dir,
             voxcpm2_python,
             voxcpm2_sidecar_script,
             voxcpm2_fast_worker_active,

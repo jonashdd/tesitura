@@ -290,12 +290,18 @@ async fn elevenlabs_tts_api_tags_autotag_preview_async_generate_history_and_mp3_
     assert!(html_str.contains("Expresividad (Temperatura)"));
     assert!(html_str.contains("Mantener motor en VRAM"));
     assert!(html_str.contains("Opciones avanzadas"));
-    assert!(html_str.contains("VoxCPM2 48kHz"));
-    assert!(html_str.contains("engine-switch-group"));
     assert!(html_str.contains("modal-design-voice"));
-    assert!(html_str.contains("Controlable"));
-    assert!(html_str.contains("Clonación total"));
-    assert!(html_str.contains("Limpiar referencia"));
+    assert!(html_str.contains("Qwen3 VoiceDesign") || html_str.contains("VoiceDesign"));
+    assert!(html_str.contains("chk-up-denoise"));
+    assert!(html_str.contains("chk-normalize-text"));
+    assert!(
+        !html_str.contains("VoxCPM2 48kHz"),
+        "removed VoxCPM2 48kHz UI must not appear"
+    );
+    assert!(
+        !html_str.contains("engine-switch-group"),
+        "single-engine studio must not show dual-engine switcher"
+    );
     assert!(
         !html_str.contains("Rápido (6)"),
         "muddy 6-step fast preset must be removed from UI"

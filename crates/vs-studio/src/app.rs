@@ -52,6 +52,8 @@ pub struct Qwen3DoctorInfo {
     pub worker_script_path: String,
     pub snapshot_dir: Option<String>,
     pub supports_batch: bool,
+    #[serde(default)]
+    pub voice_design_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +244,8 @@ pub struct GenerateSpeechInput {
     pub continuous_take: bool,
     #[serde(default)]
     pub reaction_sfx: bool,
+    #[serde(default = "default_normalize_text")]
+    pub normalize_text: bool,
     #[serde(default)]
     pub voxcpm_mode: Option<String>,
     #[serde(default)]
@@ -362,6 +366,10 @@ fn default_keep_warm() -> bool {
 }
 
 fn default_continuous_take() -> bool {
+    true
+}
+
+fn default_normalize_text() -> bool {
     true
 }
 
@@ -871,6 +879,10 @@ impl StudioApp {
                 paths.models_dir.clone(),
                 paths.qwen3_snapshot_dir.clone(),
             )
+            .with_voice_design(
+                paths.qwen3_voice_design_script.clone(),
+                paths.qwen3_voice_design_snapshot_dir.clone(),
+            )
             .with_prompt_cache_dir(paths.projects_dir.join("prompt_cache")),
         );
         let qwen3_for_evict = Arc::clone(&qwen3_sidecar);
@@ -1086,9 +1098,9 @@ impl StudioApp {
             .map_err(|_| DomainError::Adapter("Mutex de síntesis TTS envenenado".into()))?;
         let _active_guard = ActiveTtsGuard::acquire(&self.active_tts_ops);
 
-        self.vram.acquire(VramLeaseOwner::VoxCpm2Sidecar)?;
+        self.vram.acquire(VramLeaseOwner::Qwen3Sidecar)?;
 
-        let synth_res = self.tts.synthesize(&SynthRequest {
+        let synth_res = self.qwen3.synthesize(&SynthRequest {
             text: sample_text.clone(),
             instruct: None,
             ref_audio: None,
@@ -1126,7 +1138,7 @@ impl StudioApp {
         let (trimmed, _) = trim_reference_samples(&synth_out.samples, synth_out.sample_rate);
         if trimmed.is_empty() {
             return Err(DomainError::Adapter(
-                "VoxCPM2 devolvió audio vacío al diseñar la voz.".into(),
+                "Qwen3 VoiceDesign devolvió audio vacío al diseñar la voz.".into(),
             ));
         }
 
@@ -1224,6 +1236,9 @@ impl StudioApp {
                     .into_owned(),
                 snapshot_dir: q3_snap_str,
                 supports_batch: self.qwen3.supports_batch(),
+                voice_design_ready: q3_py_ok
+                    && self.paths.qwen3_voice_design_script.is_file()
+                    && self.paths.qwen3_voice_design_snapshot_dir.is_some(),
             },
             voxcpm2: VoxCpm2DoctorInfo {
                 available: self.tts.is_available(),
@@ -2026,12 +2041,30 @@ impl StudioApp {
             String::new()
         };
 
+        // Pre-compute normalized spoken text for TTS only (keeps original readable text for SRT/VTT captions).
+        let tts_texts: Vec<String> = parsed
+            .phrases
+            .iter()
+            .map(|p| {
+                if input.normalize_text {
+                    vs_domain::text_norm::normalize_spanish_for_tts(&p.spoken_text)
+                } else {
+                    p.spoken_text.clone()
+                }
+            })
+            .collect();
+
         // Pre-scan incremental phrase disk cache BEFORE acquiring VRAM or launching any engine!
         // In continuous mode, chain `prev_cache_key` into the cache key for consecutive same-style
         // takes (up to anti-drift depth 3) so Rolling Context outputs stay 100% deterministic!
         let mut plan_entries: Vec<(PathBuf, bool, bool)> = Vec::with_capacity(total);
         let mut cache_hits = 0usize;
-        for (phrase, clip) in parsed.phrases.iter().zip(resolved_clips.iter()) {
+        for ((phrase, tts_text), clip) in parsed
+            .phrases
+            .iter()
+            .zip(tts_texts.iter())
+            .zip(resolved_clips.iter())
+        {
             // Keep every continuous take anchored directly to the pristine studio master
             // `ref_code` + `ref_spk_embedding` (no recursive talker_codes blurring/drift).
             let allow_rolling_here = false;
@@ -2054,7 +2087,7 @@ impl StudioApp {
             };
             let key = compute_phrase_cache_key_with_context(
                 engine,
-                &phrase.spoken_text,
+                tts_text,
                 inst_for_key,
                 &clip.ref_cache_sig,
                 param_a,
@@ -2241,10 +2274,9 @@ impl StudioApp {
                     let reqs: Vec<SynthRequest> = chunk_indices
                         .iter()
                         .map(|&idx| {
-                            let phrase = &parsed.phrases[idx];
                             let clip = &resolved_clips[idx];
                             SynthRequest {
-                                text: phrase.spoken_text.clone(),
+                                text: tts_texts[idx].clone(),
                                 instruct: None,
                                 ref_audio: clip.ref_audio.clone(),
                                 ref_text: clip.ref_text.clone(),
@@ -2418,7 +2450,7 @@ impl StudioApp {
                         };
 
                         let out = self.tts.synthesize(&SynthRequest {
-                            text: phrase.spoken_text.clone(),
+                            text: tts_texts[idx].clone(),
                             instruct: eff_instruct,
                             ref_audio: clip.ref_audio.clone(),
                             ref_text: clip.ref_text.clone(),
@@ -2881,7 +2913,9 @@ impl StudioApp {
                     target_phrase.is_dialogue,
                 );
                 self.qwen3.synthesize(&SynthRequest {
-                    text: target_phrase.spoken_text.clone(),
+                    text: vs_domain::text_norm::normalize_spanish_for_tts(
+                        &target_phrase.spoken_text,
+                    ),
                     instruct: None,
                     ref_audio: target_ref_audio.clone(),
                     ref_text: target_ref_text.clone(),

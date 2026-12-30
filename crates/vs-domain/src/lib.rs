@@ -10,3 +10,4 @@ pub mod script_cleaner;
 pub mod subtitles;
 pub mod tags;
 pub mod text;
+pub mod text_norm;

@@ -735,6 +735,14 @@ impl FfmpegMaster {
         input_path: &Path,
         out_wav_path: &Path,
     ) -> Result<f64, DomainError> {
+        Self::normalize_uploaded_voice_file_with_options(input_path, out_wav_path, false)
+    }
+
+    pub fn normalize_uploaded_voice_file_with_options(
+        input_path: &Path,
+        out_wav_path: &Path,
+        denoise: bool,
+    ) -> Result<f64, DomainError> {
         let meta = fs::metadata(input_path).map_err(|e| {
             DomainError::Validation(format!("No se pudo leer el archivo subido: {e}"))
         })?;
@@ -750,7 +758,7 @@ impl FfmpegMaster {
             .tempfile()
             .map_err(|e| DomainError::Io(format!("No se pudo crear WAV temporal: {e}")))?;
 
-        let args = vec![
+        let mut args = vec![
             "-y".into(),
             "-hide_banner".into(),
             "-loglevel".into(),
@@ -764,6 +772,12 @@ impl FfmpegMaster {
             "0:a:0".into(),
             "-t".into(),
             "90".into(),
+        ];
+        if denoise {
+            args.push("-af".into());
+            args.push("highpass=f=80,afftdn=nf=-25:tn=1".into());
+        }
+        args.extend([
             "-ar".into(),
             "48000".into(),
             "-ac".into(),
@@ -771,7 +785,7 @@ impl FfmpegMaster {
             "-c:a".into(),
             "pcm_s16le".into(),
             tmp_48k.path().to_string_lossy().into_owned(),
-        ];
+        ]);
         if let Err(err) = run_cmd("ffmpeg", &args) {
             let msg = err.to_string();
             if msg.contains("matches no streams")
@@ -803,6 +817,15 @@ impl FfmpegMaster {
         ext_hint: &str,
         out_wav_path: &Path,
     ) -> Result<f64, DomainError> {
+        Self::normalize_uploaded_voice_with_options(input_bytes, ext_hint, out_wav_path, false)
+    }
+
+    pub fn normalize_uploaded_voice_with_options(
+        input_bytes: &[u8],
+        ext_hint: &str,
+        out_wav_path: &Path,
+        denoise: bool,
+    ) -> Result<f64, DomainError> {
         if input_bytes.is_empty() {
             return Err(DomainError::Validation(
                 "El archivo de audio subido está vacío.".into(),
@@ -830,7 +853,7 @@ impl FfmpegMaster {
             .map_err(|e| DomainError::Io(format!("No se pudo crear archivo temporal: {e}")))?;
         fs::write(tmp_in.path(), input_bytes).map_err(|e| DomainError::Io(e.to_string()))?;
 
-        Self::normalize_uploaded_voice_file(tmp_in.path(), out_wav_path)
+        Self::normalize_uploaded_voice_file_with_options(tmp_in.path(), out_wav_path, denoise)
     }
 
     pub fn infer_reaction_kind(path: &Path) -> &'static str {

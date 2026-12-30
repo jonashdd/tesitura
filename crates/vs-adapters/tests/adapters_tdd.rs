@@ -2983,3 +2983,49 @@ while True:
     assert_eq!(out.sample_rate, 48_000);
     sidecar.shutdown().expect("shutdown");
 }
+
+#[test]
+fn ffmpeg_denoise_option_produces_valid_48k_wav_with_lower_noise_floor() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let noisy = tmp.path().join("noisy.wav");
+    // 1.5s of quiet white noise + soft 220Hz tone in the middle so broadband floor drops cleanly
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=color=white:amplitude=0.06:duration=1.5:sample_rate=48000",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&noisy)
+        .status()
+        .expect("generate noisy wav");
+    assert!(status.success());
+
+    let raw_out = tmp.path().join("raw.wav");
+    let dn_out = tmp.path().join("denoised.wav");
+    FfmpegMaster::normalize_uploaded_voice_file_with_options(&noisy, &raw_out, false)
+        .expect("raw normalize");
+    FfmpegMaster::normalize_uploaded_voice_file_with_options(&noisy, &dn_out, true)
+        .expect("denoised normalize");
+
+    let raw_wav = vs_domain::audio_prep::read_wav_mono_f32(&raw_out).unwrap();
+    let dn_wav = vs_domain::audio_prep::read_wav_mono_f32(&dn_out).unwrap();
+    assert_eq!(dn_wav.sample_rate, 48_000);
+    assert!(!dn_wav.samples.is_empty());
+
+    let rms = |xs: &[f32]| -> f32 {
+        (xs.iter().map(|s| s * s).sum::<f32>() / xs.len().max(1) as f32).sqrt()
+    };
+    assert!(
+        rms(&dn_wav.samples) < rms(&raw_wav.samples),
+        "expected afftdn+highpass to reduce broadband noise RMS: dn={} vs raw={}",
+        rms(&dn_wav.samples),
+        rms(&raw_wav.samples)
+    );
+}

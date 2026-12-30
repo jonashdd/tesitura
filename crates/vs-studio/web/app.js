@@ -202,8 +202,8 @@ function formatVoicePackCounts(voice) {
   return { styles, reactions, isMultiStyle: styles > 0 || reactions > 0 };
 }
 
-function formatEngineBadge(engine) {
-  return engine === "voxcpm2" ? "VoxCPM2 48kHz" : "Qwen3-TTS";
+function formatEngineBadge() {
+  return "Qwen3-TTS";
 }
 
 function showToast(msg, kind = "info") {
@@ -292,10 +292,7 @@ class VoiceStudioApp {
       speeches: [],
       selectedVoiceId: "narrador_david_mx",
       engine: "qwen3_tts",
-      voxcpmMode: "controllable",
-      voxcpmCfg: 2.0,
-      voxcpmQuality: "studio",
-      voxcpmDenoise: false,
+      normalizeText: true,
       continuousTake: true,
       reactionSfx: false,
       temperature: 0.62,
@@ -407,11 +404,8 @@ class VoiceStudioApp {
       const payload = {
         text: editor ? editor.value : "",
         voiceId: this.state.selectedVoiceId,
-        engine: this.state.engine === "voxcpm2" ? "voxcpm2" : "qwen3_tts",
-        voxcpmMode: this.state.voxcpmMode,
-        voxcpmCfg: this.state.voxcpmCfg,
-        voxcpmQuality: this.state.voxcpmQuality,
-        voxcpmDenoise: this.state.voxcpmDenoise,
+        engine: "qwen3_tts",
+        normalizeText: this.state.normalizeText,
         continuousTake: this.state.continuousTake,
         reactionSfx: this.state.reactionSfx,
         niche: this.state.autoTagNiche,
@@ -447,18 +441,9 @@ class VoiceStudioApp {
       if (typeof saved.voiceId === "string" && saved.voiceId.trim()) {
         this.state.selectedVoiceId = saved.voiceId.trim();
       }
-      this.state.engine = saved.engine === "voxcpm2" ? "voxcpm2" : "qwen3_tts";
-      if (saved.voxcpmMode === "ultimate" || saved.voxcpmMode === "controllable") {
-        this.state.voxcpmMode = saved.voxcpmMode;
-      }
-      if (Number.isFinite(Number(saved.voxcpmCfg))) {
-        this.state.voxcpmCfg = Math.min(3.0, Math.max(1.3, Number(saved.voxcpmCfg)));
-      }
-      if (["fast", "studio", "ultra"].includes(saved.voxcpmQuality)) {
-        this.state.voxcpmQuality = saved.voxcpmQuality;
-      }
-      if (typeof saved.voxcpmDenoise === "boolean") {
-        this.state.voxcpmDenoise = saved.voxcpmDenoise;
+      this.state.engine = "qwen3_tts";
+      if (typeof saved.normalizeText === "boolean") {
+        this.state.normalizeText = saved.normalizeText;
       }
       if (typeof saved.continuousTake === "boolean") {
         this.state.continuousTake = saved.continuousTake;
@@ -720,8 +705,7 @@ class VoiceStudioApp {
     if (!dot || !doc) return;
 
     const vram = doc.vram || {};
-    const isVox = this.state.engine === "voxcpm2";
-    const info = isVox ? doc.voxcpm2 || {} : doc.qwen3_tts || {};
+    const info = doc.qwen3_tts || {};
 
     let label = "Sin motor";
     let cls = "danger";
@@ -734,9 +718,6 @@ class VoiceStudioApp {
     } else if (!info.offline_ready) {
       label = "Descarga 1.ª vez";
       cls = "warn";
-    } else if (isVox) {
-      label = info.sdpa_kv_slice_patched ? "SDPA 48 kHz" : "Listo 48 kHz";
-      cls = "ok";
     } else {
       label = "CUDA Graph";
       cls = "ok";
@@ -908,56 +889,12 @@ class VoiceStudioApp {
       if (lbl) lbl.textContent = fmt(Number(val));
     };
 
-    const isVox = this.state.engine === "voxcpm2";
-    document.querySelectorAll("[data-engine-only]").forEach((el) => {
-      el.hidden = el.dataset.engineOnly !== this.state.engine;
-    });
-    document.querySelectorAll("[data-engine]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.engine === this.state.engine);
-    });
-    const railSub = document.getElementById("rail-brand-sub");
-    if (railSub) {
-      railSub.textContent = isVox
-        ? "Estudio local · VoxCPM2"
-        : "Estudio local · Qwen3-TTS";
-    }
-    const engineDesc = document.getElementById("engine-active-desc");
-    if (engineDesc) {
-      engineDesc.textContent = isVox
-        ? "48 kHz nativo · Controlable, Clonación total y Diseño de Voz."
-        : "24 kHz másterizado a 48 kHz · CUDA Graph + Batch GPU + LoRA.";
-    }
-    const tagNote = document.getElementById("autotag-engine-note");
-    if (tagNote) {
-      tagNote.textContent = isVox
-        ? "En modo Controlable, VoxCPM2 usa las etiquetas como dirección emocional sobre el timbre clonado."
-        : "Qwen3-TTS Base agrupa las 28 etiquetas en 4 clips reales: base, dramático, animado y susurro.";
-    }
-
+    this.state.engine = "qwen3_tts";
     setSlider("sld-temp", 0.40, 1.10, this.state.temperature, "val-temp", (v) => v.toFixed(2));
-    setSlider("sld-voxcpm-cfg", 1.30, 3.00, this.state.voxcpmCfg, "val-voxcpm-cfg", (v) => v.toFixed(2));
     setSlider("sld-speed", 0.75, 1.25, this.state.speed, "val-speed", (v) => `${v.toFixed(2)}×`);
 
-    document.querySelectorAll("[data-voxcpm-mode]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.voxcpmMode === this.state.voxcpmMode);
-    });
-    const modeDesc = document.getElementById("voxcpm-mode-desc");
-    if (modeDesc) {
-      modeDesc.textContent =
-        this.state.voxcpmMode === "ultimate"
-          ? "Continuación fiel (prompt_wav + prompt_text) — copia cadencia y emoción exacta de la referencia e ignora etiquetas."
-          : "Aísla el timbre y aplica etiquetas de actuación ([whisper], [dramatic], etc.).";
-    }
-
-    const qSteps = { fast: "8 pasos", studio: "10 pasos", ultra: "14 pasos" };
-    const qLbl = document.getElementById("val-voxcpm-quality");
-    if (qLbl) qLbl.textContent = qSteps[this.state.voxcpmQuality] || "10 pasos";
-    document.querySelectorAll("[data-voxcpm-quality]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.voxcpmQuality === this.state.voxcpmQuality);
-    });
-    const chkDenoise = document.getElementById("chk-voxcpm-denoise");
-    if (chkDenoise) chkDenoise.checked = Boolean(this.state.voxcpmDenoise);
-
+    const chkNorm = document.getElementById("chk-normalize-text");
+    if (chkNorm) chkNorm.checked = Boolean(this.state.normalizeText);
     const chkCont = document.getElementById("chk-continuous-take");
     if (chkCont) chkCont.checked = this.state.continuousTake;
     const chkReact = document.getElementById("chk-reaction-sfx");
@@ -1055,9 +992,9 @@ class VoiceStudioApp {
           niche: this.state.autoTagNiche,
           voice_id: this.state.selectedVoiceId,
           accent: "auto",
-          engine: this.state.engine,
-          continuous_take: this.state.engine === "qwen3_tts" && this.state.continuousTake,
-          reaction_sfx: this.state.engine === "qwen3_tts" && this.state.reactionSfx,
+          engine: "qwen3_tts",
+          continuous_take: this.state.continuousTake,
+          reaction_sfx: this.state.reactionSfx,
         }),
       });
       this.state.detectedNicheId = parsed.niche;
@@ -1774,7 +1711,6 @@ class VoiceStudioApp {
       : "0 modelos locales (alineador proporcional 0-VRAM activo)";
 
     const q3 = doc.qwen3_tts || {};
-    const v2 = doc.voxcpm2 || {};
 
     const competingApps = Array.isArray(doc.vram?.competing_apps)
       ? doc.vram.competing_apps
@@ -1794,22 +1730,13 @@ class VoiceStudioApp {
         <div class="doctor-kv"><span>Presupuesto GPU</span><strong>${doc.vram.free_mb >= 4500 || doc.vram.active_owner ? "OK" : "VRAM baja"}</strong></div>
       </article>
       <article class="doctor-card">
-        <h3>Qwen3-TTS 1.7B</h3>
+        <h3>Qwen3-TTS 1.7B (Motor Principal)</h3>
         <div class="doctor-kv"><span>Offline Ready</span><strong>${q3.offline_ready ? "Sí (100% Offline)" : "No"}</strong></div>
+        <div class="doctor-kv"><span>VoiceDesign 1.7B</span><strong>${q3.voice_design_ready ? "Listo Offline" : "Descarga 1.ª vez"}</strong></div>
         <div class="doctor-kv"><span>CUDA Graph</span><strong>Talker + CP (cuDNN SDPA)</strong></div>
         <div class="doctor-kv"><span>Batch GPU Paralelo</span><strong>Activo (lotes 1–4)</strong></div>
         <div class="doctor-kv"><span>Python CUDA Venv</span><strong>${q3.venv_python_exists ? "OK" : "Falta"}</strong></div>
-        <div class="doctor-kv"><span>Worker</span><strong>${q3.worker_script_exists ? "qwen3_tts_worker.py" : "Falta"}</strong></div>
         <div class="doctor-kv"><span>Snapshot local</span><strong>${escapeHtml(q3.snapshot_dir || "No encontrado")}</strong></div>
-      </article>
-      <article class="doctor-card">
-        <h3>VoxCPM2 48kHz</h3>
-        <div class="doctor-kv"><span>Offline Ready</span><strong>${v2.offline_ready ? "Sí (100% Offline)" : "No"}</strong></div>
-        <div class="doctor-kv"><span>SDPA KV-Slice Patch</span><strong>${v2.sdpa_kv_slice_patched ? "Activo" : "No"}</strong></div>
-        <div class="doctor-kv"><span>Fast Prompt Cache</span><strong>${v2.fast_worker_active ? "voxcpm2_fast_worker.py" : "Legacy"}</strong></div>
-        <div class="doctor-kv"><span>Python CUDA Venv</span><strong>${v2.venv_python_exists ? "OK" : "Falta"}</strong></div>
-        <div class="doctor-kv"><span>Venv detectado</span><strong>${escapeHtml(v2.venv_python_path || "No encontrado")}</strong></div>
-        <div class="doctor-kv"><span>Snapshot local</span><strong>${escapeHtml(v2.snapshot_dir || "No encontrado")}</strong></div>
       </article>
       <article class="doctor-card">
         <h3>Audio, Whisper y Base de Datos</h3>
@@ -2167,35 +2094,25 @@ class VoiceStudioApp {
     document.getElementById("gen-btn-label").textContent = "Generando...";
 
     try {
-      const isVox = this.state.engine === "voxcpm2";
-      const payload = {
-        text,
-        engine: this.state.engine,
-        voice_id: this.state.selectedVoiceId,
-        niche: this.state.autoTagNiche,
-        accent: "auto",
-        speed: this.state.speed,
-        keep_warm: this.state.keepWarm,
-        force_regenerate: this.state.forceRegenerate,
-        seed: seedCheck.value,
-        master_enabled: this.state.masterEnabled,
-      };
-      if (isVox) {
-        payload.guidance_scale = this.state.voxcpmCfg;
-        payload.quality_mode = this.state.voxcpmQuality;
-        payload.voxcpm_mode = this.state.voxcpmMode;
-        payload.denoise = Boolean(this.state.voxcpmDenoise);
-        payload.continuous_take = false;
-        payload.reaction_sfx = false;
-      } else {
-        payload.temperature = this.state.temperature;
-        payload.batch_size = this.state.batchSize;
-        payload.continuous_take = this.state.continuousTake;
-        payload.reaction_sfx = this.state.reactionSfx;
-      }
       const res = await apiJson("/api/tts/generate", {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          text,
+          engine: "qwen3_tts",
+          voice_id: this.state.selectedVoiceId,
+          niche: this.state.autoTagNiche,
+          accent: "auto",
+          temperature: this.state.temperature,
+          batch_size: this.state.batchSize,
+          continuous_take: this.state.continuousTake,
+          reaction_sfx: this.state.reactionSfx,
+          normalize_text: Boolean(this.state.normalizeText),
+          speed: this.state.speed,
+          keep_warm: this.state.keepWarm,
+          force_regenerate: this.state.forceRegenerate,
+          seed: seedCheck.value,
+          master_enabled: this.state.masterEnabled,
+        }),
       });
       this.state.activeJobId = res.job_id;
       this.state.activeJob = res.job;
@@ -3096,49 +3013,14 @@ class VoiceStudioApp {
       this.handlePolishScript();
     });
 
-    // Dual-engine switcher + VoxCPM2 controls
-    document.querySelectorAll("[data-engine]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const next = btn.dataset.engine === "voxcpm2" ? "voxcpm2" : "qwen3_tts";
-        if (this.state.engine === next) return;
-        this.state.engine = next;
-        this.updateControlVisuals();
-        this.schedulePreviewParse();
-        this.scheduleSaveDraft();
-      });
-    });
-    document.querySelectorAll("[data-voxcpm-mode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this.state.voxcpmMode = btn.dataset.voxcpmMode === "ultimate" ? "ultimate" : "controllable";
-        this.updateControlVisuals();
-        this.scheduleSaveDraft();
-      });
-    });
-    const sldVoxCfg = document.getElementById("sld-voxcpm-cfg");
-    if (sldVoxCfg) {
-      sldVoxCfg.addEventListener("input", (e) => {
-        this.state.voxcpmCfg = Number(e.target.value);
-        this.updateControlVisuals();
+    // Qwen3-TTS controls: Normalize text, Continuous Take, Reaction SFX, Temperature & GPU Batch size
+    const chkNorm = document.getElementById("chk-normalize-text");
+    if (chkNorm) {
+      chkNorm.addEventListener("change", (e) => {
+        this.state.normalizeText = e.target.checked;
         this.scheduleSaveDraft();
       });
     }
-    document.querySelectorAll("[data-voxcpm-quality]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const q = btn.dataset.voxcpmQuality;
-        this.state.voxcpmQuality = ["fast", "studio", "ultra"].includes(q) ? q : "studio";
-        this.updateControlVisuals();
-        this.scheduleSaveDraft();
-      });
-    });
-    const chkDenoise = document.getElementById("chk-voxcpm-denoise");
-    if (chkDenoise) {
-      chkDenoise.addEventListener("change", (e) => {
-        this.state.voxcpmDenoise = e.target.checked;
-        this.scheduleSaveDraft();
-      });
-    }
-
-    // Qwen3-TTS controls: Continuous Take, Reaction SFX, Temperature & GPU Batch size
     const chkCont = document.getElementById("chk-continuous-take");
     if (chkCont) {
       chkCont.addEventListener("change", (e) => {
@@ -3191,17 +3073,12 @@ class VoiceStudioApp {
       this.scheduleSaveDraft();
     });
     document.getElementById("btn-reset-settings").addEventListener("click", () => {
-      if (this.state.engine === "voxcpm2") {
-        this.state.voxcpmMode = "controllable";
-        this.state.voxcpmCfg = 2.0;
-        this.state.voxcpmQuality = "studio";
-        this.state.voxcpmDenoise = false;
-      } else {
-        this.state.continuousTake = true;
-        this.state.reactionSfx = false;
-        this.state.temperature = this.state.selectedVoiceId === "narrador_curiosidades_mx" ? 0.72 : 0.62;
-        this.state.batchSize = 3;
-      }
+      this.state.engine = "qwen3_tts";
+      this.state.normalizeText = true;
+      this.state.continuousTake = true;
+      this.state.reactionSfx = false;
+      this.state.temperature = this.state.selectedVoiceId === "narrador_curiosidades_mx" ? 0.72 : 0.62;
+      this.state.batchSize = 3;
       this.state.speed = 1.00;
       this.state.keepWarm = true;
       this.state.forceRegenerate = false;
@@ -3322,7 +3199,7 @@ class VoiceStudioApp {
         }
         const btn = document.getElementById("btn-submit-design-voice");
         btn.disabled = true;
-        btn.textContent = "Diseñando con VoxCPM2...";
+        btn.textContent = "Diseñando con Qwen3...";
         try {
           const res = await apiJson("/api/voices/design", {
             method: "POST",
@@ -3341,12 +3218,12 @@ class VoiceStudioApp {
           this.state.selectedVoiceId = res.voice.id;
           this.renderSelectedVoice();
           this.renderVoicesView();
-          showToast(`Voz "${res.voice.name}" creada con VoxCPM2 (${res.duration_sec}s)`, "ok");
+          showToast(`Voz "${res.voice.name}" creada con Qwen3 VoiceDesign (${res.duration_sec}s)`, "ok");
         } catch (err) {
           showToast(`Error diseñando voz: ${err.message}`, "error");
         } finally {
           btn.disabled = false;
-          btn.textContent = "Crear voz con VoxCPM2";
+          btn.textContent = "Crear voz con Qwen3";
         }
       });
     }
@@ -3383,6 +3260,7 @@ class VoiceStudioApp {
       const language = document.getElementById("inp-up-lang").value;
       const instruct = document.getElementById("inp-up-instruct").value.trim() || null;
       const refText = document.getElementById("inp-up-reftext").value.trim() || null;
+      const denoise = Boolean(document.getElementById("chk-up-denoise")?.checked);
       const trainLora = Boolean(document.getElementById("chk-up-train-lora")?.checked);
 
       if (!name) {
@@ -3406,6 +3284,7 @@ class VoiceStudioApp {
           name,
           filename: file.name || "media.mp4",
           language,
+          denoise: denoise ? "true" : "false",
           train_lora: trainLora ? "true" : "false",
         });
         if (instruct) params.set("instruct", instruct);
@@ -3816,27 +3695,22 @@ class VoiceStudioApp {
         }
         this.state.autoTagPassIndex = 0;
         this.state.lastAutoTagBaseProse = null;
-        this.state.engine = sp.engine === "voxcpm2" ? "voxcpm2" : "qwen3_tts";
+        this.state.engine = "qwen3_tts";
         this.state.autoTagNiche = sp.niche || "auto";
         this.state.detectedNicheId = sp.niche || "terror";
-        if (sp.engine === "voxcpm2") {
-          const qm = String(sp.quality_mode || "").toLowerCase();
-          this.state.voxcpmQuality = ["fast", "studio", "ultra"].includes(qm) ? qm : "studio";
-          const cfg = Number(sp.guidance_scale);
-          this.state.voxcpmCfg = Number.isFinite(cfg) && cfg >= 1.3 && cfg <= 3.0 ? cfg : 2.0;
+        const cm = String(sp.quality_mode || "").match(/^continuous(?:_b(\d))?$/);
+        const bm = String(sp.quality_mode || "").match(/^batch_(\d)$/);
+        if (cm) {
+          this.state.continuousTake = true;
+          this.state.batchSize = cm[1] ? Number(cm[1]) : 2;
+        } else if (bm) {
+          this.state.continuousTake = false;
+          this.state.batchSize = Number(bm[1]);
         } else {
-          const cm = String(sp.quality_mode || "").match(/^continuous(?:_b(\d))?$/);
-          const bm = String(sp.quality_mode || "").match(/^batch_(\d)$/);
-          if (cm) {
-            this.state.continuousTake = true;
-            this.state.batchSize = cm[1] ? Number(cm[1]) : 2;
-          } else if (bm) {
-            this.state.continuousTake = false;
-            this.state.batchSize = Number(bm[1]);
-          } else {
-            this.state.continuousTake = true;
-            this.state.batchSize = 3;
-          }
+          this.state.continuousTake = true;
+          this.state.batchSize = 3;
+        }
+        if (sp.engine !== "voxcpm2") {
           const t = Number(sp.guidance_scale);
           this.state.temperature = Number.isFinite(t) && t >= 0.4 && t <= 1.1 ? t : 0.62;
         }

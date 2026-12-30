@@ -2251,3 +2251,36 @@ fn dialogue_first_person_splits_cleanly_from_third_person_and_preserves_turn_pau
     assert!((180..=240).contains(&cont_turns[1].pause_after_ms));
     assert!((150..=220).contains(&cont_turns[2].pause_after_ms));
 }
+
+#[test]
+fn spanish_text_normalizer_handles_numbers_currency_time_ordinals_units_and_tags() {
+    use vs_domain::text_norm::{normalize_spanish_for_tts, number_to_spanish};
+
+    assert_eq!(number_to_spanish(0, false, false), "cero");
+    assert_eq!(number_to_spanish(21, false, false), "veintiuno");
+    assert_eq!(number_to_spanish(21, true, false), "veintiún");
+    assert_eq!(number_to_spanish(100, false, false), "cien");
+    assert_eq!(number_to_spanish(1994, false, false), "mil novecientos noventa y cuatro");
+    assert_eq!(number_to_spanish(2_500_000, false, false), "dos millones quinientos mil");
+
+    let sample = "[whisper] En 1994 el Dr. Ruiz pagó US$300 y $1,500.50 por el 45% de 12,5% a las 3:30 PM, recorriendo 12 km en 1.ª fila (9:15 a.m.).";
+    let norm = normalize_spanish_for_tts(sample);
+    assert!(norm.starts_with("[whisper] "), "must preserve inline tag: {norm}");
+    assert!(norm.contains("mil novecientos noventa y cuatro"), "year: {norm}");
+    assert!(norm.contains("Doctor Ruiz"), "abbr: {norm}");
+    assert!(norm.contains("trescientos dólares"), "usd: {norm}");
+    assert!(norm.contains("mil quinientos pesos con cincuenta centavos"), "pesos: {norm}");
+    assert!(norm.contains("cuarenta y cinco por ciento"), "pct1: {norm}");
+    assert!(norm.contains("doce coma cinco por ciento"), "pct2: {norm}");
+    assert!(norm.contains("tres y media de la tarde"), "time1: {norm}");
+    assert!(norm.contains("doce kilómetros"), "unit: {norm}");
+    assert!(norm.contains("primera fila"), "ordinal: {norm}");
+    assert!(norm.contains("nueve y quince de la mañana"), "time2: {norm}");
+
+    // Preserves tags, URLs, emails, and plain prose verbatim
+    let keep = "[pause 400ms] Escribí a hola@ejemplo.com o visitá https://tesitura.app/1234 ahora.";
+    assert_eq!(normalize_spanish_for_tts(keep), keep);
+
+    let plain = "Mateo caminó en silencio hasta la puerta de madera.";
+    assert_eq!(normalize_spanish_for_tts(plain), plain);
+}

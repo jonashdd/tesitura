@@ -67,6 +67,8 @@ pub struct Qwen3Sidecar {
     worker_script: PathBuf,
     models_dir: PathBuf,
     snapshot_dir: Option<PathBuf>,
+    voice_design_script: Option<PathBuf>,
+    voice_design_snapshot_dir: Option<PathBuf>,
     prompt_cache_dir: Option<PathBuf>,
     state: Mutex<Option<LiveSidecar>>,
     ref_cache: Mutex<HashMap<(PathBuf, u64, u64), PreparedRefEntry>>,
@@ -211,6 +213,8 @@ impl Qwen3Sidecar {
             worker_script,
             models_dir,
             snapshot_dir,
+            voice_design_script: None,
+            voice_design_snapshot_dir: None,
             prompt_cache_dir: None,
             state: Mutex::new(None),
             ref_cache: Mutex::new(HashMap::new()),
@@ -223,6 +227,118 @@ impl Qwen3Sidecar {
     pub fn with_prompt_cache_dir(mut self, dir: PathBuf) -> Self {
         self.prompt_cache_dir = Some(dir);
         self
+    }
+
+    pub fn with_voice_design(
+        mut self,
+        script: PathBuf,
+        snapshot_dir: Option<PathBuf>,
+    ) -> Self {
+        self.voice_design_script = Some(script);
+        self.voice_design_snapshot_dir = snapshot_dir;
+        self
+    }
+
+    fn run_voice_design_oneshot(&self, req: &SynthRequest) -> Result<SynthOutput, DomainError> {
+        let script = self.voice_design_script.as_ref().ok_or_else(|| {
+            DomainError::Adapter("Script de Qwen3 VoiceDesign no configurado.".into())
+        })?;
+        if !self.python_path.is_file() {
+            return Err(DomainError::Adapter(format!(
+                "No existe Python de Qwen3-TTS: {}",
+                self.python_path.display()
+            )));
+        }
+        if !script.is_file() {
+            return Err(DomainError::Adapter(format!(
+                "No existe worker Qwen3 VoiceDesign: {}",
+                script.display()
+            )));
+        }
+        let instruct = req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DomainError::Validation("Falta la descripción de voz para Qwen3 VoiceDesign.".into())
+            })?;
+
+        // Free any warm Base Qwen3 worker before loading VoiceDesign on 8 GB GPUs.
+        let _ = self.shutdown();
+
+        let tmp_wav = TempBuilder::new()
+            .prefix("vs_qwen3_vd_")
+            .suffix(".wav")
+            .tempfile()
+            .map_err(|e| DomainError::Io(format!("No se pudo crear WAV temporal VoiceDesign: {e}")))?;
+        let out_path = tmp_wav.path().to_path_buf();
+
+        let lang = map_qwen3_language(&req.language);
+        let mut cmd = Command::new(&self.python_path);
+        cmd.arg(script)
+            .arg("--text")
+            .arg(&req.text)
+            .arg("--instruct")
+            .arg(instruct)
+            .arg("--language")
+            .arg(lang)
+            .arg("--out")
+            .arg(&out_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("HF_HUB_DISABLE_SYMLINKS", "1")
+            .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+            .env("HF_HUB_DISABLE_XET", "1")
+            .env("HF_DEACTIVATE_ASYNC_LOAD", "1")
+            .env("TORCH_COMPILE_DISABLE", "1")
+            .env("TORCHDYNAMO_DISABLE", "1")
+            .env("TORCHINDUCTOR_DISABLE", "1");
+
+        if let Some(seed) = req.seed {
+            cmd.arg("--seed").arg(seed.to_string());
+        }
+        if let Some(snap) = &self.voice_design_snapshot_dir {
+            cmd.env("QWEN3_VOICE_DESIGN_MODEL", snap);
+        }
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd.output().map_err(|e| {
+            DomainError::Adapter(format!("Fallo al ejecutar Qwen3 VoiceDesign: {e}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(DomainError::Adapter(format!(
+                "Qwen3 VoiceDesign terminó con error ({:?}): {tail}",
+                output.status.code()
+            )));
+        }
+
+        let decoded = read_wav_mono_f32(&out_path)?;
+        let trimmed = trim_speech_edges_rms(&decoded.samples, decoded.sample_rate, 0.030, 0.070);
+        let duration_sec = if decoded.sample_rate > 0 {
+            trimmed.len() as f32 / decoded.sample_rate as f32
+        } else {
+            0.0
+        };
+        Ok(SynthOutput {
+            samples: trimmed,
+            sample_rate: decoded.sample_rate,
+            duration_sec,
+        })
     }
 
     pub fn prompt_cache_hits(&self) -> usize {
@@ -571,6 +687,15 @@ impl TtsEnginePort for Qwen3Sidecar {
             return Err(DomainError::Validation(
                 "Texto vacío en SynthRequest".into(),
             ));
+        }
+
+        if req.ref_audio.is_none()
+            && req
+                .description
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return self.run_voice_design_oneshot(req);
         }
 
         let ref_path = req.ref_audio.as_deref().ok_or_else(|| {

@@ -527,6 +527,8 @@ struct UploadVoiceReq {
     description: Option<String>,
     #[serde(default)]
     train_lora: bool,
+    #[serde(default)]
+    denoise: bool,
 }
 
 async fn api_upload_voice(
@@ -588,9 +590,15 @@ async fn api_upload_voice(
         None
     };
     let ext_for_lora = ext_hint.clone();
+    let denoise = req.denoise;
 
     let (duration_sec, final_ref_text, auto_transcribed) = tokio::task::spawn_blocking(move || {
-        let dur = FfmpegMaster::normalize_uploaded_voice(&raw_bytes, &ext_hint, &dst_for_task)?;
+        let dur = FfmpegMaster::normalize_uploaded_voice_with_options(
+            &raw_bytes,
+            &ext_hint,
+            &dst_for_task,
+            denoise,
+        )?;
         if let Some(manual) = provided_ref_text {
             Ok::<_, DomainError>((dur, Some(manual), false))
         } else if let Some(transcribed) =
@@ -1350,6 +1358,8 @@ struct UploadVoiceStreamQuery {
     description: Option<String>,
     #[serde(default)]
     train_lora: bool,
+    #[serde(default)]
+    denoise: bool,
 }
 
 async fn api_upload_voice_stream(
@@ -1393,9 +1403,14 @@ async fn api_upload_voice_stream(
         .map(String::from);
     let app_for_task = Arc::clone(&app);
     let lang_for_task = language.clone();
+    let denoise = q.denoise;
 
     let norm_res = tokio::task::spawn_blocking(move || {
-        let dur = FfmpegMaster::normalize_uploaded_voice_file(&media_for_task, &dst_for_task)?;
+        let dur = FfmpegMaster::normalize_uploaded_voice_file_with_options(
+            &media_for_task,
+            &dst_for_task,
+            denoise,
+        )?;
         if let Some(manual) = provided_ref_text {
             Ok::<_, DomainError>((dur, Some(manual), false))
         } else if let Some(transcribed) =
@@ -1497,6 +1512,8 @@ async fn api_train_voice_lora_stream(
 struct UploadStyleStreamQuery {
     filename: Option<String>,
     ref_text: Option<String>,
+    #[serde(default)]
+    denoise: bool,
 }
 
 async fn api_upsert_voice_style_stream(
@@ -1530,9 +1547,14 @@ async fn api_upsert_voice_style_stream(
         .map(String::from);
     let app_for_task = Arc::clone(&app);
     let lang_for_task = voice.language.clone();
+    let denoise = q.denoise;
 
     let norm_res = tokio::task::spawn_blocking(move || {
-        let dur = FfmpegMaster::normalize_uploaded_voice_file(&media_for_task, &dst_for_task)?;
+        let dur = FfmpegMaster::normalize_uploaded_voice_file_with_options(
+            &media_for_task,
+            &dst_for_task,
+            denoise,
+        )?;
         if let Some(manual) = provided_ref_text {
             Ok::<_, DomainError>((dur, manual, false))
         } else if let Some(transcribed) =
