@@ -1199,6 +1199,129 @@ impl TtsEnginePort for Qwen3Sidecar {
         })
     }
 
+    fn design_voice_pack(&self, reqs: &[SynthRequest]) -> Result<Vec<SynthOutput>, DomainError> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let script = self.voice_design_script.as_ref().ok_or_else(|| {
+            DomainError::Adapter("Script de Qwen3 VoiceDesign no configurado.".into())
+        })?;
+        if !self.python_path.is_file() {
+            return Err(DomainError::Adapter(format!(
+                "No existe Python de Qwen3-TTS: {}",
+                self.python_path.display()
+            )));
+        }
+        if !script.is_file() {
+            return Err(DomainError::Adapter(format!(
+                "No existe worker Qwen3 VoiceDesign: {}",
+                script.display()
+            )));
+        }
+
+        // Free warm Base worker once before loading VoiceDesign for the entire style pack.
+        let _ = self.shutdown();
+
+        let mut tmp_wavs: Vec<NamedTempFile> = Vec::with_capacity(reqs.len());
+        let mut manifest: Vec<serde_json::Value> = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let instruct = req
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DomainError::Validation("Falta la descripción de voz para Qwen3 VoiceDesign.".into())
+                })?;
+            let tmp_wav = TempBuilder::new()
+                .prefix("vs_qwen3_vd_pack_")
+                .suffix(".wav")
+                .tempfile()
+                .map_err(|e| {
+                    DomainError::Io(format!("No se pudo crear WAV temporal VoiceDesign: {e}"))
+                })?;
+            let out_path = tmp_wav.path().to_string_lossy().into_owned();
+            manifest.push(serde_json::json!({
+                "key": req.style_key.as_deref().unwrap_or("default"),
+                "text": req.text,
+                "instruct": instruct,
+                "language": map_qwen3_language(&req.language),
+                "seed": req.seed,
+                "out": out_path,
+            }));
+            tmp_wavs.push(tmp_wav);
+        }
+
+        let manifest_file = TempBuilder::new()
+            .prefix("vs_qwen3_vd_manifest_")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|e| DomainError::Io(format!("No se pudo crear manifest VoiceDesign: {e}")))?;
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| DomainError::Adapter(format!("Error serializando manifest: {e}")))?;
+        fs::write(manifest_file.path(), manifest_bytes)
+            .map_err(|e| DomainError::Io(e.to_string()))?;
+
+        let mut cmd = Command::new(&self.python_path);
+        cmd.arg(script)
+            .arg("--styles-json")
+            .arg(manifest_file.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("HF_HUB_DISABLE_SYMLINKS", "1")
+            .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+            .env("HF_HUB_DISABLE_XET", "1")
+            .env("HF_DEACTIVATE_ASYNC_LOAD", "1")
+            .env("TORCH_COMPILE_DISABLE", "1")
+            .env("TORCHDYNAMO_DISABLE", "1")
+            .env("TORCHINDUCTOR_DISABLE", "1");
+        if let Some(snap) = &self.voice_design_snapshot_dir {
+            cmd.env("QWEN3_VOICE_DESIGN_MODEL", snap);
+        }
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd.output().map_err(|e| {
+            DomainError::Adapter(format!("Fallo al ejecutar Qwen3 VoiceDesign pack: {e}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = stderr
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(DomainError::Adapter(format!(
+                "Qwen3 VoiceDesign pack terminó con error ({:?}): {tail}",
+                output.status.code()
+            )));
+        }
+
+        let mut outputs = Vec::with_capacity(tmp_wavs.len());
+        for tmp_wav in &tmp_wavs {
+            let decoded = read_wav_mono_f32(tmp_wav.path())?;
+            let trimmed = trim_speech_edges_rms(&decoded.samples, decoded.sample_rate, 0.030, 0.070);
+            let duration_sec = if decoded.sample_rate > 0 {
+                trimmed.len() as f32 / decoded.sample_rate as f32
+            } else {
+                0.0
+            };
+            outputs.push(SynthOutput {
+                samples: trimmed,
+                sample_rate: decoded.sample_rate,
+                duration_sec,
+            });
+        }
+        Ok(outputs)
+    }
+
     fn shutdown(&self) -> Result<(), DomainError> {
         if let Ok(mut cache) = self.ref_cache.lock() {
             cache.clear();

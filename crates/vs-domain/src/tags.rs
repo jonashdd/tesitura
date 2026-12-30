@@ -510,6 +510,7 @@ pub fn resolve_accent(raw: Option<&str>) -> Option<&'static AccentPreset> {
 pub enum ResolvedTag {
     Acting(&'static AudioTagDef),
     PauseMs(u32),
+    Speaker(Option<String>),
 }
 
 fn tag_token_re() -> &'static Regex {
@@ -533,7 +534,28 @@ fn compact_tag_key(raw: &str) -> String {
 }
 
 pub fn resolve_tag(raw_inner: &str) -> Option<ResolvedTag> {
-    let norm = strip_accents_lower(raw_inner.trim());
+    let trimmed = raw_inner.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let p_norm = strip_accents_lower(prefix.trim());
+        if matches!(
+            p_norm.as_str(),
+            "voz" | "voice" | "speaker" | "hablante" | "personaje"
+        ) {
+            let name = rest.trim();
+            let n_norm = strip_accents_lower(name);
+            if name.is_empty()
+                || matches!(
+                    n_norm.as_str(),
+                    "default" | "base" | "narrador" | "principal" | "reset"
+                )
+            {
+                return Some(ResolvedTag::Speaker(None));
+            }
+            return Some(ResolvedTag::Speaker(Some(name.to_string())));
+        }
+    }
+
+    let norm = strip_accents_lower(trimmed);
     if norm.is_empty() {
         return None;
     }
@@ -613,6 +635,8 @@ pub struct TaggedPhrase {
     pub has_explicit_pause: bool,
     #[serde(default)]
     pub is_dialogue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     pub emphasis_words: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_style: Option<String>,
@@ -1161,6 +1185,7 @@ struct DraftPhrase {
     explicit_pause_ms: u32,
     broke_only_for_pause: bool,
     is_dialogue: bool,
+    speaker: Option<String>,
 }
 
 fn starts_with_dialogue_opener(text: &str) -> bool {
@@ -1277,6 +1302,7 @@ pub fn coalesce_tagged_phrases(phrases: Vec<TaggedPhrase>, max_chars: usize) -> 
             && starts_with_dialogue_opener(&next.spoken_text);
         let can_merge = acc.boundary_kind == BoundaryKind::SentenceEnd
             && !acc.has_explicit_pause
+            && next.speaker == acc.speaker
             && next.is_dialogue == acc.is_dialogue
             && !back_to_back_quotes
             && next.tags == acc.tags
@@ -1370,6 +1396,7 @@ pub fn coalesce_for_continuous_take(
         let same_style = next.style_bucket() == acc.style_bucket();
         let whisper_compatible = next.whisper == acc.whisper || acc.style_bucket() == "whisper";
         let reaction_allows_merge = !include_reaction_sfx || next.reaction_sound().is_none();
+        let same_speaker = next.speaker == acc.speaker;
         let same_voice_role = next.is_dialogue == acc.is_dialogue;
         let back_to_back_quotes = acc.is_dialogue
             && next.is_dialogue
@@ -1382,6 +1409,7 @@ pub fn coalesce_for_continuous_take(
 
         let candidate_text = if boundary_allows_merge
             && !acc.has_explicit_pause
+            && same_speaker
             && same_style
             && whisper_compatible
             && reaction_allows_merge
@@ -1510,6 +1538,7 @@ pub fn parse_tagged_script(
 
     let re = tag_token_re();
     let mut drafts: Vec<DraftPhrase> = Vec::new();
+    let mut active_speaker: Option<String> = None;
 
     for (para_idx, para) in paragraphs.iter().enumerate() {
         let mut pending_tags: Vec<&'static AudioTagDef> = Vec::new();
@@ -1522,7 +1551,8 @@ pub fn parse_tagged_script(
                                para_idx: usize,
                                trailing_boundary: BoundaryKind,
                                next_pre_pause: u32,
-                               broke_only_for_pause: bool| {
+                               broke_only_for_pause: bool,
+                               speaker: &Option<String>| {
             let cleaned = clean_spoken_fragment(chunk);
             if cleaned.is_empty() || count_words(&cleaned) == 0 {
                 return;
@@ -1576,6 +1606,7 @@ pub fn parse_tagged_script(
                     explicit_pause_ms: 0,
                     broke_only_for_pause: pause_only,
                     is_dialogue,
+                    speaker: speaker.clone(),
                 });
             }
         };
@@ -1602,11 +1633,35 @@ pub fn parse_tagged_script(
                             bkind,
                             0,
                             !ends_with_sentence_punct(before.trim_end()),
+                            &active_speaker,
                         );
                     }
                     if let Some(prev) = drafts.last_mut() {
                         prev.explicit_pause_ms = prev.explicit_pause_ms.saturating_add(ms).min(3000);
                     }
+                }
+                Some(ResolvedTag::Speaker(next_speaker)) => {
+                    let before_has_text = count_words(&clean_spoken_fragment(before)) > 0;
+                    if before_has_text {
+                        let bkind = if ends_with_sentence_punct(before.trim_end())
+                            && !ends_with_ellipsis(before.trim_end())
+                        {
+                            BoundaryKind::SentenceEnd
+                        } else {
+                            BoundaryKind::ClauseSwitch
+                        };
+                        emit_text_chunk(
+                            before,
+                            &mut pending_tags,
+                            &mut drafts,
+                            para_idx,
+                            bkind,
+                            0,
+                            false,
+                            &active_speaker,
+                        );
+                    }
+                    active_speaker = next_speaker;
                 }
                 Some(ResolvedTag::Acting(def)) => {
                     let before_has_text = count_words(&clean_spoken_fragment(before)) > 0;
@@ -1626,6 +1681,7 @@ pub fn parse_tagged_script(
                             bkind,
                             def.pre_pause_ms,
                             false,
+                            &active_speaker,
                         );
                     } else if drafts.len() > para_start_idx {
                         if let Some(prev) = drafts.last_mut() {
@@ -1653,6 +1709,7 @@ pub fn parse_tagged_script(
                             bkind,
                             0,
                             false,
+                            &active_speaker,
                         );
                     }
                 }
@@ -1669,6 +1726,7 @@ pub fn parse_tagged_script(
             BoundaryKind::ParagraphBreak,
             0,
             false,
+            &active_speaker,
         );
 
         // Ensure the last phrase emitted in this paragraph carries ParagraphBreak
@@ -1786,6 +1844,7 @@ pub fn parse_tagged_script(
             boundary_kind,
             has_explicit_pause: draft.explicit_pause_ms > 0,
             is_dialogue: draft.is_dialogue,
+            speaker: draft.speaker,
             emphasis_words,
             resolved_style: None,
             resolved_reaction: None,

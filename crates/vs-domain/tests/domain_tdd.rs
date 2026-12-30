@@ -2284,3 +2284,28 @@ fn spanish_text_normalizer_handles_numbers_currency_time_ordinals_units_and_tags
     let plain = "Mateo caminó en silencio hasta la puerta de madera.";
     assert_eq!(normalize_spanish_for_tts(plain), plain);
 }
+
+#[test]
+fn multi_speaker_voz_tags_parse_cleanly_and_block_continuous_merge() {
+    use vs_domain::tags::{coalesce_for_continuous_take, parse_tagged_script};
+    let pb_cat = PlaybookCatalog::load_from_dir(std::path::Path::new("../../director/playbooks")).unwrap();
+    let terror = pb_cat.books.get("terror").unwrap();
+
+    let script = "[voz:David] [thoughtful] Alguien llamó a las tres. [voz:Elena] [whisper] No abras todavía. [voz:default] Y luego silencio.";
+    let parsed = parse_tagged_script(script, terror, None, None).unwrap();
+    assert_eq!(parsed.phrases.len(), 3, "got {:#?}", parsed.phrases);
+    assert_eq!(parsed.phrases[0].speaker.as_deref(), Some("David"));
+    assert_eq!(parsed.phrases[1].speaker.as_deref(), Some("Elena"));
+    assert_eq!(parsed.phrases[2].speaker, None);
+    for p in &parsed.phrases {
+        assert!(!p.spoken_text.contains('[') && !p.spoken_text.contains("voz:"), "leak: {}", p.spoken_text);
+    }
+
+    // Continuous coalescing MUST NEVER merge two different speakers
+    let s2 = "[voz:David] Primera frase. Segunda frase. [voz:Elena] Respuesta aparte.";
+    let p2 = parse_tagged_script(s2, terror, None, None).unwrap();
+    let cont = coalesce_for_continuous_take(p2.phrases, 480, false);
+    assert_eq!(cont.len(), 2, "must keep David and Elena separate: {:#?}", cont);
+    assert_eq!(cont[0].speaker.as_deref(), Some("David"));
+    assert_eq!(cont[1].speaker.as_deref(), Some("Elena"));
+}

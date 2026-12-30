@@ -70,13 +70,33 @@ def _write_wav_s16le(path: str, wav_np, sr: int) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Qwen3-TTS 1.7B VoiceDesign one-shot CLI")
-    parser.add_argument("--text", required=True)
-    parser.add_argument("--instruct", required=True)
+    parser.add_argument("--styles-json", default=None, help="JSON list of {key,text,instruct,language,seed,out} to render in one model load")
+    parser.add_argument("--text", default=None)
+    parser.add_argument("--instruct", default=None)
     parser.add_argument("--language", default="Spanish")
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--out", default=None)
     parser.add_argument("--model", default=None)
     args = parser.parse_args()
+
+    if args.styles_json:
+        with open(args.styles_json, "r", encoding="utf-8") as fh:
+            jobs = json.load(fh)
+        if not isinstance(jobs, list) or not jobs:
+            raise ValueError("--styles-json must contain a non-empty JSON list.")
+    else:
+        if not args.text or not args.instruct or not args.out:
+            parser.error("Provide --styles-json OR all of --text, --instruct, and --out.")
+        jobs = [
+            {
+                "key": "default",
+                "text": args.text,
+                "instruct": args.instruct,
+                "language": args.language,
+                "seed": args.seed,
+                "out": args.out,
+            }
+        ]
 
     import torch
     from qwen_tts import Qwen3TTSModel
@@ -90,13 +110,12 @@ def main() -> int:
         device_map = "cpu"
         dtype = torch.float32
 
-    if args.seed is not None:
-        torch.manual_seed(int(args.seed))
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(int(args.seed))
-
     model_path = _resolve_model_path(args.model)
-    print(f"[qwen3_voice_design] Loading {model_path} on {device_map} ({dtype})", file=sys.stderr, flush=True)
+    print(
+        f"[qwen3_voice_design] Loading {model_path} on {device_map} ({dtype}) for {len(jobs)} item(s)",
+        file=sys.stderr,
+        flush=True,
+    )
     model = Qwen3TTSModel.from_pretrained(
         model_path,
         dtype=dtype,
@@ -104,27 +123,46 @@ def main() -> int:
         device_map=device_map,
     )
 
-    with torch.inference_mode():
-        wavs, sr = model.generate_voice_design(
-            text=args.text,
-            language=args.language,
-            instruct=args.instruct,
-        )
-
-    if not wavs:
-        raise RuntimeError("Qwen3 VoiceDesign returned empty audio list.")
-    n_samples = _write_wav_s16le(args.out, wavs[0], int(sr))
-    print(
-        json.dumps(
+    items_out = []
+    for job in jobs:
+        seed = job.get("seed")
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(int(seed))
+        with torch.inference_mode():
+            wavs, sr = model.generate_voice_design(
+                text=job["text"],
+                language=job.get("language") or "Spanish",
+                instruct=job["instruct"],
+            )
+        if not wavs:
+            raise RuntimeError(f"Qwen3 VoiceDesign returned empty audio for key={job.get('key')!r}.")
+        n_samples = _write_wav_s16le(job["out"], wavs[0], int(sr))
+        items_out.append(
             {
-                "ok": True,
+                "key": job.get("key", "default"),
                 "sample_rate": int(sr),
                 "n_samples": n_samples,
                 "duration_sec": round(n_samples / float(sr), 3) if sr else 0.0,
             }
-        ),
-        flush=True,
-    )
+        )
+
+    if args.styles_json:
+        print(json.dumps({"ok": True, "items": items_out}), flush=True)
+    else:
+        first = items_out[0]
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "sample_rate": first["sample_rate"],
+                    "n_samples": first["n_samples"],
+                    "duration_sec": first["duration_sec"],
+                }
+            ),
+            flush=True,
+        )
     return 0
 
 

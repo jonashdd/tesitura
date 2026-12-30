@@ -74,6 +74,8 @@ fn make_test_router() -> (axum::Router, TempDir, Arc<AtomicUsize>, Arc<FakeSineT
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
 
@@ -294,6 +296,8 @@ async fn elevenlabs_tts_api_tags_autotag_preview_async_generate_history_and_mp3_
     assert!(html_str.contains("Qwen3 VoiceDesign") || html_str.contains("VoiceDesign"));
     assert!(html_str.contains("chk-up-denoise"));
     assert!(html_str.contains("chk-normalize-text"));
+    assert!(html_str.contains("chk-whisper-karaoke"));
+    assert!(html_str.contains("chk-des-style-pack"));
     assert!(
         !html_str.contains("VoxCPM2 48kHz"),
         "removed VoxCPM2 48kHz UI must not appear"
@@ -719,6 +723,8 @@ async fn incremental_phrase_cache_reuses_unchanged_phrases_and_skips_gpu_on_full
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let acquires = Arc::new(AtomicUsize::new(0));
@@ -1341,6 +1347,8 @@ async fn job_cancellation_and_jobs_listing_and_idle_vram_reaper() {
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let evictions = Arc::new(AtomicUsize::new(0));
@@ -1595,6 +1603,8 @@ async fn qwen3_tts_batched_api_saves_engine_and_evicts_mutually_on_engine_switch
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| {
@@ -1868,6 +1878,8 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| {
@@ -2488,6 +2500,8 @@ async fn qwen3_batch_sorts_by_style_and_char_length_preserves_order_and_prunes_c
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| {
@@ -3196,6 +3210,8 @@ async fn qwen3_speaker_identity_anchor_propagates_selectively_and_v4_phrase_cach
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| {
@@ -3452,6 +3468,8 @@ async fn continuous_take_mode_coalesces_rolls_context_caches_deterministically_a
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
     let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| {
@@ -3797,6 +3815,8 @@ async fn dynamic_phrase_sampling_boosts_dialogue_and_keeps_narration_grounded() 
     paths.studio_db_path = tmp.path().join("studio.db");
     paths.projects_dir = tmp.path().join("studio_projects");
     paths.data_dir = tmp.path().join("data");
+    // Avoid spawning real CPU Whisper Python processes on synthetic sine-wave test audio.
+    paths.whisper_cache_dirs.clear();
     std::fs::create_dir_all(&paths.projects_dir).unwrap();
 
     let playbooks = PlaybookCatalog::load_from_dir(&paths.playbooks_dir).unwrap();
@@ -4450,6 +4470,104 @@ async fn voxcpm2_ultimate_mode_and_denoise_forward_and_emit_ready_segments() {
             req.instruct
         );
     }
+}
+
+#[tokio::test]
+async fn multi_speaker_routing_and_voice_design_four_style_pack() {
+    let (router, _tmp, _evictions, tts_spy) = make_test_router();
+
+    // 1. VoiceDesign with generate_style_pack=true creates base + all 4 style clips
+    let res_vd = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/voices/design")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "name": "ElenaTest",
+                        "accent": "es-MX",
+                        "gender": "female",
+                        "description": "warm clear female narrator",
+                        "generate_style_pack": true,
+                        "seed": 55,
+                        "keep_warm": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_vd.status(), StatusCode::CREATED);
+    let vd_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_vd.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let styles = vd_json["voice"]["styles"].as_object().expect("styles map");
+    assert_eq!(styles.len(), 4, "expected 4 generated styles, got {styles:?}");
+    for k in ["default", "whisper", "dramatic", "amused"] {
+        assert!(styles.contains_key(k), "missing style {k}");
+    }
+
+    // 2. Multi-speaker script routes [voz:David] and [voz:ElenaTest] to distinct ref_audios
+    tts_spy.last_requests.lock().unwrap().clear();
+    let res_gen = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tts/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "text": "[voz:David] [thoughtful] Alguien llamó a la puerta. [voz:ElenaTest] [whisper] No abras todavía.",
+                        "engine": "qwen3_tts",
+                        "voice_id": "narrador_david_mx",
+                        "continuous_take": true,
+                        "whisper_karaoke": false,
+                        "batch_size": 3,
+                        "keep_warm": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_gen.status(), StatusCode::ACCEPTED);
+    let gen_body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res_gen.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let job_id = gen_body["job_id"].as_str().unwrap().to_string();
+
+    let mut final_job = serde_json::Value::Null;
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let jr = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tts/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j: serde_json::Value =
+            serde_json::from_slice(&to_bytes(jr.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        if matches!(j["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
+            final_job = j;
+            break;
+        }
+    }
+    assert_eq!(final_job["status"].as_str(), Some("completed"), "job: {final_job}");
+
+    let reqs = tts_spy.last_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected 2 distinct speaker requests, got {}", reqs.len());
+    let ref_paths: Vec<String> = reqs
+        .iter()
+        .filter_map(|r| r.ref_audio.as_ref().map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+    assert_ne!(ref_paths[0], ref_paths[1], "David and ElenaTest must use distinct ref_audio clips: {ref_paths:?}");
 }
 
 

@@ -184,10 +184,30 @@ function formatSourceLabel(source) {
 }
 
 const VOICE_STYLE_DEFS = [
-  { key: "default", label: "Base / Narrador", hint: "Texto normal y [thoughtful]" },
-  { key: "whisper", label: "Susurro real", hint: "[whisper], [softly], [awed]" },
-  { key: "dramatic", label: "Dramático / Tenso", hint: "[dramatic], [tense], [menacing], [urgent]" },
-  { key: "amused", label: "Burlón / Alegre", hint: "[chuckles], [sarcastic], [excited], [warm]" },
+  {
+    key: "default",
+    label: "Base / Narrador",
+    hint: "Texto normal y [thoughtful]",
+    script: "A las tres de la mañana nadie llama a una puerta con buenas noticias.",
+  },
+  {
+    key: "whisper",
+    label: "Susurro real",
+    hint: "[whisper], [softly], [awed]",
+    script: "Escucha bien... nadie debe saber lo que vimos esa noche.",
+  },
+  {
+    key: "dramatic",
+    label: "Dramático / Tenso",
+    hint: "[dramatic], [tense], [menacing], [urgent]",
+    script: "En ese instante, la puerta se abrió sola y el silencio lo cubrió todo.",
+  },
+  {
+    key: "amused",
+    label: "Burlón / Alegre",
+    hint: "[chuckles], [sarcastic], [excited], [warm]",
+    script: "¡Claro! Qué gran idea salir sin linterna a las tres de la mañana.",
+  },
 ];
 
 const VOICE_REACTION_DEFS = [
@@ -265,7 +285,9 @@ function renderHighlightedText(raw, tagCategoryByKey) {
     const normInner = stripAccentsLower(m[1].trim());
     const compact = normInner.replace(/[^a-z0-9]/g, "");
     let cls = "inline-tag-pill unknown";
-    if (PAUSE_TAG_RE.test(normInner) || PAUSE_SHORTHAND_KEYS.has(compact)) {
+    if (/^(?:voz|voice|speaker|hablante|personaje):/.test(normInner)) {
+      cls = "inline-tag-pill cat-speaker";
+    } else if (PAUSE_TAG_RE.test(normInner) || PAUSE_SHORTHAND_KEYS.has(compact)) {
       cls = "inline-tag-pill cat-pacing";
     } else if (tagCategoryByKey.has(compact)) {
       cls = `inline-tag-pill cat-${tagCategoryByKey.get(compact)}`;
@@ -293,6 +315,8 @@ class VoiceStudioApp {
       selectedVoiceId: "narrador_david_mx",
       engine: "qwen3_tts",
       normalizeText: true,
+      whisperKaraoke: true,
+      packDenoise: false,
       continuousTake: true,
       reactionSfx: false,
       temperature: 0.62,
@@ -406,6 +430,7 @@ class VoiceStudioApp {
         voiceId: this.state.selectedVoiceId,
         engine: "qwen3_tts",
         normalizeText: this.state.normalizeText,
+        whisperKaraoke: this.state.whisperKaraoke,
         continuousTake: this.state.continuousTake,
         reactionSfx: this.state.reactionSfx,
         niche: this.state.autoTagNiche,
@@ -444,6 +469,9 @@ class VoiceStudioApp {
       this.state.engine = "qwen3_tts";
       if (typeof saved.normalizeText === "boolean") {
         this.state.normalizeText = saved.normalizeText;
+      }
+      if (typeof saved.whisperKaraoke === "boolean") {
+        this.state.whisperKaraoke = saved.whisperKaraoke;
       }
       if (typeof saved.continuousTake === "boolean") {
         this.state.continuousTake = saved.continuousTake;
@@ -895,6 +923,8 @@ class VoiceStudioApp {
 
     const chkNorm = document.getElementById("chk-normalize-text");
     if (chkNorm) chkNorm.checked = Boolean(this.state.normalizeText);
+    const chkKaraoke = document.getElementById("chk-whisper-karaoke");
+    if (chkKaraoke) chkKaraoke.checked = Boolean(this.state.whisperKaraoke);
     const chkCont = document.getElementById("chk-continuous-take");
     if (chkCont) chkCont.checked = this.state.continuousTake;
     const chkReact = document.getElementById("chk-reaction-sfx");
@@ -1301,6 +1331,9 @@ class VoiceStudioApp {
         const tagsHtml = (p.tags || []).length
           ? p.tags.map((t) => `<span class="tag-badge-mini">[${escapeHtml(t)}]</span>`).join("")
           : `<span class="metric-chip">narrador</span>`;
+        const speakerBadge = p.speaker
+          ? `<span class="speaker-chip-mini">Voz: ${escapeHtml(p.speaker)}</span>`
+          : "";
         const styleBadge = p.resolved_style
           ? `<span class="style-chip-mini">Estilo: ${escapeHtml(p.resolved_style)}</span>`
           : "";
@@ -1328,6 +1361,7 @@ class VoiceStudioApp {
               <div class="breakdown-tags">
                 ${seekPill}
                 <strong>#${p.index}</strong>
+                ${speakerBadge}
                 ${tagsHtml}
                 ${styleBadge}
                 ${reactBadge}
@@ -1584,7 +1618,7 @@ class VoiceStudioApp {
               <span class="pack-row-name">${escapeHtml(def.label)}</span>
               <span class="status-pill ${configured ? "ok" : ""}">${configured ? "Configurado" : "Sin clip"}</span>
             </div>
-            <div class="pack-row-ref">${escapeHtml(configured && clip.ref_text ? `«${clip.ref_text}»` : def.hint)}</div>
+            <div class="pack-row-ref">${escapeHtml(configured && clip.ref_text ? `«${clip.ref_text}»` : `Leé en voz alta: «${def.script}»`)}</div>
           </div>
           <div class="pack-row-actions">
             ${configured ? `<button type="button" class="btn-mini" data-action="preview-voice" data-url="${escapeHtml(previewUrl)}" title="Escuchar">${isPlaying ? "■" : "▶"}</button>` : ""}
@@ -1677,6 +1711,15 @@ class VoiceStudioApp {
 
     body.innerHTML = `
       ${loraSectionHtml}
+      <section class="pack-section">
+        <div class="pack-guide-banner">
+          <div><strong>Guía rápida de 4 tomas (~1 min):</strong> grabá cada frase en el tono sugerido para que esta voz iguale la naturalidad de David y Carlos sin necesitar un LoRA.</div>
+          <label class="lora-upload-toggle" style="margin:0;">
+            <input id="chk-pack-denoise" type="checkbox" ${this.state.packDenoise ? "checked" : ""} />
+            <span>Limpiar ruido de fondo (filtro espectral 48 kHz · 0 VRAM)</span>
+          </label>
+        </div>
+      </section>
       <section class="pack-section">
         <div class="pack-section-head">
           <span class="pack-section-title">Estilos de actuación</span>
@@ -1791,7 +1834,29 @@ class VoiceStudioApp {
     }
 
     const query = stripAccentsLower(before.slice(openIdx + 1));
-    const matches = this.state.tags.filter((t) => {
+    const speakerEntries = [
+      {
+        canonical: "voz:default",
+        example_token: "[voz:default]",
+        label_es: "Voz principal",
+        description_es: "Vuelve a la voz seleccionada en el panel",
+        category: "speaker",
+        aliases: ["voice", "hablante", "narrador"],
+      },
+      ...this.state.voices.slice(0, 10).map((v) => {
+        const shortName = String(v.name || v.id).split(/[\s—(]/)[0].trim() || v.id;
+        return {
+          canonical: `voz:${shortName}`,
+          example_token: `[voz:${shortName}]`,
+          label_es: v.name || v.id,
+          description_es: "Cambiar de personaje desde este punto",
+          category: "speaker",
+          aliases: [v.id, v.name || "", "voz", "voice", "personaje"],
+        };
+      }),
+    ];
+    const allAcItems = [...this.state.tags, ...speakerEntries];
+    const matches = allAcItems.filter((t) => {
       if (!query) return true;
       return (
         stripAccentsLower(t.canonical).includes(query) ||
@@ -2107,6 +2172,7 @@ class VoiceStudioApp {
           continuous_take: this.state.continuousTake,
           reaction_sfx: this.state.reactionSfx,
           normalize_text: Boolean(this.state.normalizeText),
+          whisper_karaoke: Boolean(this.state.whisperKaraoke),
           speed: this.state.speed,
           keep_warm: this.state.keepWarm,
           force_regenerate: this.state.forceRegenerate,
@@ -2672,6 +2738,7 @@ class VoiceStudioApp {
     try {
       const params = new URLSearchParams({ filename: file.name || "media.mp4" });
       if (target.kind === "style") {
+        if (this.state.packDenoise) params.set("denoise", "true");
         const res = await apiStreamFile(
           `/api/voices/${encodeURIComponent(target.voiceId)}/styles/${encodeURIComponent(target.key)}/upload-file?${params.toString()}`,
           file
@@ -3021,6 +3088,13 @@ class VoiceStudioApp {
         this.scheduleSaveDraft();
       });
     }
+    const chkKaraoke = document.getElementById("chk-whisper-karaoke");
+    if (chkKaraoke) {
+      chkKaraoke.addEventListener("change", (e) => {
+        this.state.whisperKaraoke = e.target.checked;
+        this.scheduleSaveDraft();
+      });
+    }
     const chkCont = document.getElementById("chk-continuous-take");
     if (chkCont) {
       chkCont.addEventListener("change", (e) => {
@@ -3075,6 +3149,7 @@ class VoiceStudioApp {
     document.getElementById("btn-reset-settings").addEventListener("click", () => {
       this.state.engine = "qwen3_tts";
       this.state.normalizeText = true;
+      this.state.whisperKaraoke = true;
       this.state.continuousTake = true;
       this.state.reactionSfx = false;
       this.state.temperature = this.state.selectedVoiceId === "narrador_curiosidades_mx" ? 0.72 : 0.62;
@@ -3193,13 +3268,14 @@ class VoiceStudioApp {
         const gender = document.getElementById("inp-des-gender").value;
         const description = document.getElementById("inp-des-desc").value.trim();
         const sampleText = document.getElementById("inp-des-sample").value.trim() || null;
+        const generateStylePack = Boolean(document.getElementById("chk-des-style-pack")?.checked);
         if (!name || !description) {
           showToast("Ingresá nombre y descripción para diseñar la voz.", "error");
           return;
         }
         const btn = document.getElementById("btn-submit-design-voice");
         btn.disabled = true;
-        btn.textContent = "Diseñando con Qwen3...";
+        btn.textContent = generateStylePack ? "Diseñando 4 estilos..." : "Diseñando con Qwen3...";
         try {
           const res = await apiJson("/api/voices/design", {
             method: "POST",
@@ -3209,6 +3285,7 @@ class VoiceStudioApp {
               gender,
               description,
               sample_text: sampleText,
+              generate_style_pack: generateStylePack,
               keep_warm: this.state.keepWarm,
             }),
           });
@@ -3218,7 +3295,9 @@ class VoiceStudioApp {
           this.state.selectedVoiceId = res.voice.id;
           this.renderSelectedVoice();
           this.renderVoicesView();
-          showToast(`Voz "${res.voice.name}" creada con Qwen3 VoiceDesign (${res.duration_sec}s)`, "ok");
+          const stCount = Object.keys(res.voice.styles || {}).length;
+          const packNote = stCount > 0 ? ` · Pack ${stCount}/4 estilos listo` : "";
+          showToast(`Voz "${res.voice.name}" creada con Qwen3 VoiceDesign (${res.duration_sec}s${packNote})`, "ok");
         } catch (err) {
           showToast(`Error diseñando voz: ${err.message}`, "error");
         } finally {
@@ -3251,6 +3330,15 @@ class VoiceStudioApp {
       const f = e.dataTransfer?.files?.[0];
       if (f) this.setPendingUploadFile(f);
     });
+
+    const packBodyEl = document.getElementById("voice-pack-body");
+    if (packBodyEl) {
+      packBodyEl.addEventListener("change", (e) => {
+        if (e.target && e.target.id === "chk-pack-denoise") {
+          this.state.packDenoise = Boolean(e.target.checked);
+        }
+      });
+    }
 
     // Submit Upload Voice
     document.getElementById("form-upload-voice").addEventListener("submit", async (e) => {

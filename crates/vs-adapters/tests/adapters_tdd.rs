@@ -3029,3 +3029,54 @@ fn ffmpeg_denoise_option_produces_valid_48k_wav_with_lower_noise_floor() {
         rms(&raw_wav.samples)
     );
 }
+
+#[test]
+fn whisper_karaoke_alignment_maps_words_monotonically_and_preserves_display_tokens() {
+    use vs_adapters::whisper_aligner::apply_whisper_words_to_segments;
+    use vs_domain::ports::{CaptionSegment, WordTimestamp};
+
+    let mut segs = vec![CaptionSegment {
+        id: 1,
+        speaker: Some("David".into()),
+        voice_id: None,
+        emotion: vs_domain::script::Emotion::Neutral,
+        pace: vs_domain::script::Pace::Normal,
+        whisper: false,
+        emphasis_words: vec!["Ruiz".into()],
+        text: "El Dr. Ruiz pagó $2,500 hoy.".into(),
+        start: 0.0,
+        end: 3.0,
+        duration: 3.0,
+        words: vec![WordTimestamp {
+            word: "Ruiz".into(),
+            start: 0.5,
+            end: 0.8,
+            emphasis: true,
+        }],
+    }];
+    let whisper_words = vec![
+        ("El".into(), 0.05, 0.22),
+        ("doctor".into(), 0.24, 0.58),
+        ("Ruiz".into(), 0.60, 0.92),
+        ("pago".into(), 0.95, 1.25),
+        ("dos".into(), 1.28, 1.48),
+        ("mil".into(), 1.50, 1.72),
+        ("quinientos".into(), 1.74, 2.22),
+        ("pesos".into(), 2.25, 2.55),
+        ("hoy".into(), 2.58, 2.95),
+    ];
+
+    assert!(apply_whisper_words_to_segments(&mut segs, &whisper_words));
+    let w = &segs[0].words;
+    assert_eq!(w.len(), 6, "display tokens preserved: {w:?}");
+    assert_eq!(w[1].word, "Dr.");
+    assert_eq!(w[4].word, "$2,500");
+    assert!(w[2].emphasis, "emphasis flag preserved on Ruiz");
+    assert!((w[2].start - 0.60).abs() < 0.01, "Ruiz start anchored to Whisper: {:?}", w[2]);
+    assert!((w[5].end - 3.0).abs() < 0.05, "final word closes cleanly at seg end");
+    for pair in w.windows(2) {
+        assert!(pair[0].start <= pair[1].start && pair[0].end <= pair[1].end + 0.001, "monotonic: {pair:?}");
+    }
+
+    assert!(!apply_whisper_words_to_segments(&mut segs, &[]));
+}

@@ -109,6 +109,13 @@ pub trait TtsEnginePort: Send + Sync {
     fn synthesize_continuous(&self, reqs: &[SynthRequest]) -> Result<Vec<SynthOutput>, DomainError> {
         self.synthesize_batch(reqs)
     }
+    fn design_voice_pack(&self, reqs: &[SynthRequest]) -> Result<Vec<SynthOutput>, DomainError> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.synthesize(req)?);
+        }
+        Ok(out)
+    }
     fn shutdown(&self) -> Result<(), DomainError>;
     fn prompt_cache_hits(&self) -> usize {
         0

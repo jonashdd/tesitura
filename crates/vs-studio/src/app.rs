@@ -246,6 +246,8 @@ pub struct GenerateSpeechInput {
     pub reaction_sfx: bool,
     #[serde(default = "default_normalize_text")]
     pub normalize_text: bool,
+    #[serde(default = "default_whisper_karaoke")]
+    pub whisper_karaoke: bool,
     #[serde(default)]
     pub voxcpm_mode: Option<String>,
     #[serde(default)]
@@ -343,6 +345,8 @@ pub struct VoiceDesignInput {
     pub seed: Option<i64>,
     #[serde(default = "default_keep_warm")]
     pub keep_warm: bool,
+    #[serde(default)]
+    pub generate_style_pack: bool,
 }
 
 fn default_engine() -> String {
@@ -371,6 +375,77 @@ fn default_continuous_take() -> bool {
 
 fn default_normalize_text() -> bool {
     true
+}
+
+fn default_whisper_karaoke() -> bool {
+    true
+}
+
+fn resolve_voice_by_speaker_tag<'a>(
+    voices: &'a [VoiceProfileRecord],
+    default_voice: &'a VoiceProfileRecord,
+    speaker_tag: Option<&str>,
+) -> &'a VoiceProfileRecord {
+    let Some(raw) = speaker_tag.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_voice;
+    };
+    let needle = vs_domain::text::strip_accents_lower(raw);
+    if needle.is_empty()
+        || matches!(
+            needle.as_str(),
+            "default" | "base" | "narrador" | "principal" | "reset"
+        )
+    {
+        return default_voice;
+    }
+
+    // 1. Exact ID match
+    if let Some(v) = voices
+        .iter()
+        .find(|v| vs_domain::text::strip_accents_lower(&v.id) == needle)
+    {
+        return v;
+    }
+    // 2. Exact display name match
+    if let Some(v) = voices
+        .iter()
+        .find(|v| vs_domain::text::strip_accents_lower(&v.name) == needle)
+    {
+        return v;
+    }
+    // 3. Exact word-token match inside voice name (e.g. "David" -> "David — Narrador Misterio")
+    if let Some(v) = voices.iter().find(|v| {
+        let name_norm = vs_domain::text::strip_accents_lower(&v.name);
+        name_norm
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| !tok.is_empty() && tok == needle)
+    }) {
+        return v;
+    }
+    // 4. Substring fallback on name or id
+    if let Some(v) = voices.iter().find(|v| {
+        vs_domain::text::strip_accents_lower(&v.name).contains(&needle)
+            || vs_domain::text::strip_accents_lower(&v.id).contains(&needle)
+    }) {
+        return v;
+    }
+    default_voice
+}
+
+fn partition_misses_by_lora(
+    miss_indices: &[usize],
+    loras: &[Option<PathBuf>],
+) -> Vec<(Option<PathBuf>, Vec<usize>)> {
+    let mut groups: Vec<(Option<PathBuf>, Vec<usize>)> = Vec::new();
+    for &idx in miss_indices {
+        let lora = loras.get(idx).cloned().flatten();
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == lora) {
+            list.push(idx);
+        } else {
+            groups.push((lora, vec![idx]));
+        }
+    }
+    groups
 }
 
 fn default_design_accent() -> String {
@@ -1100,34 +1175,70 @@ impl StudioApp {
 
         self.vram.acquire(VramLeaseOwner::Qwen3Sidecar)?;
 
-        let synth_res = self.qwen3.synthesize(&SynthRequest {
-            text: sample_text.clone(),
-            instruct: None,
-            ref_audio: None,
-            ref_text: None,
-            anchor_ref_audio: None,
-            style_key: None,
-            lora_adapter_path: None,
-            allow_rolling: false,
-            description: Some(full_prompt.clone()),
-            language: accent_id.to_string(),
-            seed: Some(seed),
-            guidance_scale: Some(2.0),
-            num_step: Some(10),
-            temperature: None,
-            top_p: None,
-            voxcpm_mode: None,
-            denoise: false,
-        });
+        let style_specs: Vec<(&'static str, String, String, i64)> = if input.generate_style_pack {
+            vec![
+                ("default", sample_text.clone(), full_prompt.clone(), seed),
+                (
+                    "whisper",
+                    "Escucha bien... nadie debe saber lo que vimos esa noche.".to_string(),
+                    format!("{full_prompt}, hushed intimate whisper, soft breathy close mic"),
+                    seed.wrapping_add(1),
+                ),
+                (
+                    "dramatic",
+                    "En ese instante, la puerta se abrió sola y el silencio lo cubrió todo."
+                        .to_string(),
+                    format!("{full_prompt}, slow tense dramatic delivery, deep gravity"),
+                    seed.wrapping_add(2),
+                ),
+                (
+                    "amused",
+                    "¡Claro! Qué gran idea salir sin linterna a las tres de la mañana.".to_string(),
+                    format!("{full_prompt}, warm playful amused tone, slight smile in voice"),
+                    seed.wrapping_add(3),
+                ),
+            ]
+        } else {
+            vec![("default", sample_text.clone(), full_prompt.clone(), seed)]
+        };
 
-        let synth_out = match synth_res {
-            Ok(out) => {
+        let reqs: Vec<SynthRequest> = style_specs
+            .iter()
+            .map(|(style_key, txt, desc, s)| SynthRequest {
+                text: txt.clone(),
+                instruct: None,
+                ref_audio: None,
+                ref_text: None,
+                anchor_ref_audio: None,
+                style_key: Some((*style_key).to_string()),
+                lora_adapter_path: None,
+                allow_rolling: false,
+                description: Some(desc.clone()),
+                language: accent_id.to_string(),
+                seed: Some(*s),
+                guidance_scale: Some(2.0),
+                num_step: Some(10),
+                temperature: None,
+                top_p: None,
+                voxcpm_mode: None,
+                denoise: false,
+            })
+            .collect();
+
+        let synth_res = if input.generate_style_pack {
+            self.qwen3.design_voice_pack(&reqs)
+        } else {
+            self.qwen3.synthesize(&reqs[0]).map(|o| vec![o])
+        };
+
+        let synth_outs = match synth_res {
+            Ok(outs) => {
                 if input.keep_warm {
                     self.touch_tts_activity();
                 } else {
                     let _ = self.evict_vram_now();
                 }
-                out
+                outs
             }
             Err(err) => {
                 let _ = self.evict_vram_now();
@@ -1135,7 +1246,10 @@ impl StudioApp {
             }
         };
 
-        let (trimmed, _) = trim_reference_samples(&synth_out.samples, synth_out.sample_rate);
+        let default_out = synth_outs.first().ok_or_else(|| {
+            DomainError::Adapter("Qwen3 VoiceDesign devolvió audio vacío al diseñar la voz.".into())
+        })?;
+        let (trimmed, _) = trim_reference_samples(&default_out.samples, default_out.sample_rate);
         if trimmed.is_empty() {
             return Err(DomainError::Adapter(
                 "Qwen3 VoiceDesign devolvió audio vacío al diseñar la voz.".into(),
@@ -1146,16 +1260,37 @@ impl StudioApp {
         let custom_dir = self.paths.data_dir.join("voices_custom");
         fs::create_dir_all(&custom_dir).map_err(|e| DomainError::Io(e.to_string()))?;
         let dst = custom_dir.join(format!("{id}.wav"));
-        write_wav_s16le(&dst, &trimmed, synth_out.sample_rate)?;
+        write_wav_s16le(&dst, &trimmed, default_out.sample_rate)?;
 
-        let duration_sec = if synth_out.sample_rate > 0 {
-            trimmed.len() as f64 / synth_out.sample_rate as f64
+        let duration_sec = if default_out.sample_rate > 0 {
+            trimmed.len() as f64 / default_out.sample_rate as f64
         } else {
             0.0
         };
 
+        let mut styles_map = HashMap::new();
+        if input.generate_style_pack && synth_outs.len() == style_specs.len() {
+            let pack_dir = custom_dir.join("packs").join(&id);
+            fs::create_dir_all(&pack_dir).map_err(|e| DomainError::Io(e.to_string()))?;
+            for ((style_key, txt, _, _), out) in style_specs.iter().zip(synth_outs.iter()) {
+                let (st_trim, _) = trim_reference_samples(&out.samples, out.sample_rate);
+                if st_trim.is_empty() {
+                    continue;
+                }
+                let st_path = pack_dir.join(format!("style_{style_key}.wav"));
+                write_wav_s16le(&st_path, &st_trim, out.sample_rate)?;
+                styles_map.insert(
+                    (*style_key).to_string(),
+                    vs_domain::ports::VoiceStyleClip {
+                        wav_path: st_path.to_string_lossy().into_owned(),
+                        ref_text: txt.clone(),
+                    },
+                );
+            }
+        }
+
         let record = VoiceProfileRecord {
-            id,
+            id: id.clone(),
             name,
             source: "ai_designed".to_string(),
             ref_audio_path: dst.to_string_lossy().into_owned(),
@@ -1169,13 +1304,17 @@ impl StudioApp {
             language: accent_id.to_string(),
             seed: Some(seed),
             created_at: Utc::now().to_rfc3339(),
-            styles: HashMap::new(),
+            styles: styles_map.clone(),
             reactions: HashMap::new(),
             lora_adapter_path: None,
         };
         self.repo.upsert_voice(&record)?;
+        for (style_key, clip) in &styles_map {
+            let _ = self.repo.upsert_voice_style(&id, style_key, clip);
+        }
+        let final_record = self.repo.get_voice(&id)?.unwrap_or(record);
 
-        Ok((record, (duration_sec * 100.0).round() / 100.0))
+        Ok((final_record, (duration_sec * 100.0).round() / 100.0))
     }
 
     pub fn doctor(&self) -> Result<DoctorReport, DomainError> {
@@ -1868,29 +2007,13 @@ impl StudioApp {
         let phrase_cache_dir = self.paths.projects_dir.join("phrase_cache");
         fs::create_dir_all(&phrase_cache_dir).map_err(|e| DomainError::Io(e.to_string()))?;
 
-        let base_ref_audio_path = if voice.ref_audio_path.trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(&voice.ref_audio_path))
-        };
-        let canonical_default_ref: Option<PathBuf> = voice
-            .styles
-            .get("default")
-            .filter(|c| !c.wav_path.trim().is_empty())
-            .map(|c| PathBuf::from(&c.wav_path))
-            .or_else(|| base_ref_audio_path.clone());
-        let has_real_whisper = voice
-            .styles
-            .get("whisper")
-            .is_some_and(|c| !c.wav_path.trim().is_empty());
-        let voice_lora_path = if engine == EngineId::Qwen3Tts {
-            resolve_voice_lora_path(voice.lora_adapter_path.as_deref())
-        } else {
-            None
-        };
-        let voice_lora_fp = qwen3_lora_cache_fingerprint(voice_lora_path.as_deref());
+        let all_voices = self.repo.list_voices()?;
 
         struct ResolvedPhraseClip {
+            voice_id: String,
+            language: String,
+            description: Option<String>,
+            lora_adapter_path: Option<PathBuf>,
             style_key: String,
             ref_audio: Option<PathBuf>,
             ref_text: Option<String>,
@@ -1917,8 +2040,35 @@ impl StudioApp {
 
         let mut resolved_clips: Vec<ResolvedPhraseClip> = Vec::with_capacity(total);
         for phrase in &parsed.phrases {
+            let p_voice = resolve_voice_by_speaker_tag(
+                &all_voices,
+                &voice,
+                phrase.speaker.as_deref(),
+            );
+            let p_base_ref = if p_voice.ref_audio_path.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(&p_voice.ref_audio_path))
+            };
+            let p_canonical_default: Option<PathBuf> = p_voice
+                .styles
+                .get("default")
+                .filter(|c| !c.wav_path.trim().is_empty())
+                .map(|c| PathBuf::from(&c.wav_path))
+                .or_else(|| p_base_ref.clone());
+            let p_has_real_whisper = p_voice
+                .styles
+                .get("whisper")
+                .is_some_and(|c| !c.wav_path.trim().is_empty());
+            let p_lora_path = if engine == EngineId::Qwen3Tts {
+                resolve_voice_lora_path(p_voice.lora_adapter_path.as_deref())
+            } else {
+                None
+            };
+            let p_lora_fp = qwen3_lora_cache_fingerprint(p_lora_path.as_deref());
+
             let bucket = phrase.style_bucket();
-            let (style_key, ref_audio, ref_text) = if let Some(clip) = voice
+            let (style_key, ref_audio, ref_text) = if let Some(clip) = p_voice
                 .styles
                 .get(bucket)
                 .filter(|c| !c.wav_path.trim().is_empty())
@@ -1929,13 +2079,13 @@ impl StudioApp {
                     Some(clip.ref_text.clone())
                 };
                 (bucket.to_string(), Some(PathBuf::from(&clip.wav_path)), rt)
-            } else if let Some(clip) = voice
+            } else if let Some(clip) = p_voice
                 .styles
                 .get("default")
                 .filter(|c| !c.wav_path.trim().is_empty())
             {
                 let rt = if clip.ref_text.trim().is_empty() {
-                    voice.ref_text.clone()
+                    p_voice.ref_text.clone()
                 } else {
                     Some(clip.ref_text.clone())
                 };
@@ -1947,8 +2097,8 @@ impl StudioApp {
             } else {
                 (
                     "default".to_string(),
-                    base_ref_audio_path.clone(),
-                    voice.ref_text.clone(),
+                    p_base_ref.clone(),
+                    p_voice.ref_text.clone(),
                 )
             };
 
@@ -1956,7 +2106,7 @@ impl StudioApp {
                 resolve_qwen3_anchor_ref(
                     &style_key,
                     ref_audio.as_deref(),
-                    canonical_default_ref.as_deref(),
+                    p_canonical_default.as_deref(),
                 )
             } else {
                 None
@@ -1975,13 +2125,13 @@ impl StudioApp {
                 &style_key,
                 ref_text.as_deref().unwrap_or(""),
                 &anchor_sha,
-                &voice_lora_fp,
+                &p_lora_fp,
             );
 
             // Smart intimate_eq: when using a real human whisper style clip, let the natural cloned
             // whisper shine with gentle -1.2 dB attenuation instead of synthetic close-mic EQ!
             let (effective_gain_db, effective_intimate_eq) =
-                if (bucket == "whisper" || phrase.whisper) && has_real_whisper {
+                if (bucket == "whisper" || phrase.whisper) && p_has_real_whisper {
                     (-1.2f32, false)
                 } else {
                     (phrase.gain_db, phrase.intimate_eq)
@@ -1989,7 +2139,7 @@ impl StudioApp {
 
             let (reaction_key, pre_reaction_wav) = if input.reaction_sfx {
                 match phrase.reaction_sound() {
-                    Some(rk) => match voice.reactions.get(rk).filter(|s| !s.trim().is_empty()) {
+                    Some(rk) => match p_voice.reactions.get(rk).filter(|s| !s.trim().is_empty()) {
                         Some(wav) => (Some(rk.to_string()), Some(PathBuf::from(wav))),
                         None => (None, None),
                     },
@@ -1999,14 +2149,27 @@ impl StudioApp {
                 (None, None)
             };
 
+            let p_base_temp = if input.temperature.is_some() {
+                temperature
+            } else if p_voice.id == "narrador_curiosidades_mx"
+                || matches!(pb.id.as_str(), "animado" | "curiosidad")
+            {
+                0.72
+            } else {
+                0.62
+            };
             let (phrase_temp, phrase_top_p) = if engine == EngineId::Qwen3Tts {
-                compute_phrase_sampling(temperature, &style_key, phrase.is_dialogue)
+                compute_phrase_sampling(p_base_temp, &style_key, phrase.is_dialogue)
             } else {
                 (temperature, 0.88)
             };
             let phrase_temp_millis = (phrase_temp * 1000.0).round() as i64;
 
             resolved_clips.push(ResolvedPhraseClip {
+                voice_id: p_voice.id.clone(),
+                language: p_voice.language.clone(),
+                description: p_voice.description.clone(),
+                lora_adapter_path: p_lora_path,
                 style_key,
                 ref_audio,
                 ref_text,
@@ -2155,8 +2318,8 @@ impl StudioApp {
                     pace: phrase.pace,
                     whisper: phrase.whisper,
                     emphasis_words: phrase.emphasis_words.clone(),
-                    speaker: None,
-                    voice_id: Some(voice.id.clone()),
+                    speaker: phrase.speaker.clone(),
+                    voice_id: Some(clip.voice_id.clone()),
                     gain_db: clip.effective_gain_db,
                     fade_ms: 12,
                     tempo_factor: if engine == EngineId::Qwen3Tts {
@@ -2191,10 +2354,22 @@ impl StudioApp {
                 .iter()
                 .map(|p| p.spoken_text.chars().count())
                 .collect();
-            // Cross-style length-sorted balanced batching: per-item `ref_audio`, `ref_text`,
-            // `style_key`, `anchor_ref_audio`, `temperature`, and `top_p` travel independently
-            // inside each IPC item, maximizing GPU batch fill on mixed-emotion scripts.
-            let gpu_batches = group_indices_for_gpu_batches(&miss_indices, &char_lens, batch_size);
+            // Partition misses by LoRA adapter (first-seen order keeps phrase #0 first),
+            // then run cross-style length-sorted balanced batching inside each LoRA group
+            // because Qwen3's batch IPC applies one LoRA adapter per batch.
+            let phrase_loras: Vec<Option<PathBuf>> = resolved_clips
+                .iter()
+                .map(|c| c.lora_adapter_path.clone())
+                .collect();
+            let lora_groups = partition_misses_by_lora(&miss_indices, &phrase_loras);
+            let mut gpu_batches: Vec<Vec<usize>> = Vec::new();
+            for (_, group_indices) in lora_groups {
+                gpu_batches.extend(group_indices_for_gpu_batches(
+                    &group_indices,
+                    &char_lens,
+                    batch_size,
+                ));
+            }
             let total_batches = gpu_batches.len();
             let mut synth_done = 0usize;
 
@@ -2282,10 +2457,10 @@ impl StudioApp {
                                 ref_text: clip.ref_text.clone(),
                                 anchor_ref_audio: clip.anchor_ref_audio.clone(),
                                 style_key: Some(clip.style_key.clone()),
-                                lora_adapter_path: voice_lora_path.clone(),
+                                lora_adapter_path: clip.lora_adapter_path.clone(),
                                 allow_rolling: false,
                                 description: None,
-                                language: voice.language.clone(),
+                                language: clip.language.clone(),
                                 seed: Some(seed),
                                 guidance_scale: None,
                                 num_step: None,
@@ -2347,8 +2522,8 @@ impl StudioApp {
                         pace: phrase.pace,
                         whisper: phrase.whisper,
                         emphasis_words: phrase.emphasis_words.clone(),
-                        speaker: None,
-                        voice_id: Some(voice.id.clone()),
+                        speaker: phrase.speaker.clone(),
+                        voice_id: Some(clip.voice_id.clone()),
                         gain_db: clip.effective_gain_db,
                         fade_ms: 12,
                         tempo_factor: effective_qwen3_tempo_factor(phrase),
@@ -2458,8 +2633,8 @@ impl StudioApp {
                             style_key: None,
                             lora_adapter_path: None,
                             allow_rolling: false,
-                            description: voice.description.clone(),
-                            language: voice.language.clone(),
+                            description: clip.description.clone(),
+                            language: clip.language.clone(),
                             seed: Some(seed),
                             guidance_scale: Some(guidance_scale),
                             num_step: Some(num_step),
@@ -2502,8 +2677,8 @@ impl StudioApp {
                         pace: phrase.pace,
                         whisper: phrase.whisper,
                         emphasis_words: phrase.emphasis_words.clone(),
-                        speaker: None,
-                        voice_id: Some(voice.id.clone()),
+                        speaker: phrase.speaker.clone(),
+                        voice_id: Some(clip.voice_id.clone()),
                         gain_db: clip.effective_gain_db,
                         fade_ms: 12,
                         tempo_factor: effective_qwen3_tempo_factor(phrase),
@@ -2592,7 +2767,7 @@ impl StudioApp {
         };
 
         let aligner = WhisperAligner::proportional();
-        let report = self.master.master(
+        let mut report = self.master.master(
             &MasterRequest {
                 title: title.clone(),
                 language: voice.language.clone(),
@@ -2607,6 +2782,31 @@ impl StudioApp {
             },
             &aligner,
         )?;
+
+        // Optional single-pass CPU int8 Faster-Whisper karaoke alignment (0 VRAM).
+        if input.whisper_karaoke {
+            if let Some(model_dir) = self.paths.preferred_faster_whisper_for_icl() {
+                self.update_job(job_id, |j| {
+                    j.phase = "Alineando subtítulos karaoke (Whisper CPU · 0 VRAM)...".to_string();
+                    j.percent = 94;
+                });
+                if let Ok(true) = vs_adapters::whisper_aligner::align_mastered_captions_cpu(
+                    &self.paths.runtime_python,
+                    &model_dir,
+                    &report.narration_path,
+                    &voice.language,
+                    &mut report.captions.segments,
+                ) {
+                    report.captions.source = "faster-whisper-karaoke".to_string();
+                    if let Ok(cj) = serde_json::to_string_pretty(&report.captions) {
+                        let _ = fs::write(&report.captions_path, format!("{cj}\n"));
+                    }
+                    if let Ok(rj) = serde_json::to_string_pretty(&report) {
+                        let _ = fs::write(&report.report_path, format!("{rj}\n"));
+                    }
+                }
+            }
+        }
 
         let rel_audio = format!("speeches/{speech_id}/narration.wav");
         let rel_captions = format!("speeches/{speech_id}/captions.json");
@@ -2768,6 +2968,15 @@ impl StudioApp {
             }
         }
 
+        let target_phrase = phrases[target_pos].clone();
+        let all_voices_rr = self.repo.list_voices().unwrap_or_default();
+        let voice = resolve_voice_by_speaker_tag(
+            &all_voices_rr,
+            &voice,
+            target_phrase.speaker.as_deref(),
+        )
+        .clone();
+
         let base_ref_audio_path = if voice.ref_audio_path.trim().is_empty() {
             None
         } else {
@@ -2862,7 +3071,6 @@ impl StudioApp {
             }
         };
 
-        let target_phrase = phrases[target_pos].clone();
         let (target_style_key, target_ref_audio, target_ref_text, _, _, target_reaction_key, _) =
             resolve_clip(&target_phrase);
         let target_anchor_ref_audio = if engine == EngineId::Qwen3Tts {

@@ -312,6 +312,17 @@
                 <div class="advanced-body">
                   <div class="setting-block toggle-row">
                     <div>
+                      <div class="setting-label">Subtítulos karaoke precisos (Whisper CPU)</div>
+                      <div class="setting-desc">Alinea cada palabra al milisegundo sobre el audio final (0 VRAM, ~5 s CPU)</div>
+                    </div>
+                    <label class="switch">
+                      <input id="chk-whisper-karaoke" type="checkbox" checked />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+
+                  <div class="setting-block toggle-row">
+                    <div>
                       <div class="setting-label">Normalizar números, fechas y horas</div>
                       <div class="setting-desc">Convierte cifras ($1,500, 45%, 3:30 PM, Dr.) a español hablado antes de sintetizar</div>
                     </div>
@@ -607,6 +618,11 @@
         <label class="field-group">
           <span>Texto de muestra (opcional)</span>
           <textarea id="inp-des-sample" class="textarea-clean" rows="2" placeholder="Dejá vacío para usar la muestra automática del acento elegido..."></textarea>
+        </label>
+
+        <label class="lora-upload-toggle">
+          <input id="chk-des-style-pack" type="checkbox" checked />
+          <span>Generar pack completo de 4 estilos (base, susurro, dramático, animado) en una sola carga</span>
         </label>
 
         <div class="modal-actions">
