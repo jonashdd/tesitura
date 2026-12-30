@@ -5,8 +5,8 @@
   "description": "Narración de miedo o misterio: arranca con calma inquietante, construye tensión con pausas y respiraciones, y desemboca en un golpe final bajo o susurrado.",
   "language_hint": "es",
   "detection": {
-    "keywords": ["miedo", "terror", "horror", "sombra", "sombras", "oscuridad", "fantasma", "monstruo", "susurro", "susurra", "noche", "medianoche", "muerto", "muerte", "sangre", "grito", "escalofrio", "espeluznante", "embrujado", "maldito", "pesadilla", "pasos", "sotano", "atico", "velas", "espejo", "reflejo", "temblor", "helado", "criatura", "demonio", "alma", "ataud", "cementerio", "acechando", "leyenda", "ruido", "detras"],
-    "patterns": ["no mires", "a las \\d+", "si (escuchas|ves|oyes)", "dicen que", "nadie (sabe|sale|volvio|sobrevivio)", "cuenta regresiva", "ultima vez", "puerta se (abrio|cerro)"]
+    "keywords": ["miedo", "terror", "horror", "sombra", "sombras", "oscuridad", "fantasma", "monstruo", "susurro", "susurra", "noche", "medianoche", "madrugada", "muerto", "muerte", "sangre", "grito", "escalofrio", "escalofrios", "espeluznante", "embrujado", "maldito", "maldicion", "pesadilla", "pasos", "sotano", "atico", "velas", "espejo", "reflejo", "temblor", "temblando", "helado", "criatura", "demonio", "alma", "ataud", "cementerio", "acechando", "leyenda", "ruido", "detras", "respirando", "respiracion", "tinieblas", "silencio", "desaparecio", "desaparecido", "aterrador", "inquietante", "pacto", "ceniza", "lindero", "susto", "cadaver", "tumba", "paralisis", "posesion", "aparicion", "penumbra", "aliento", "pulso"],
+    "patterns": ["no mires", "a las \\d+", "a las (una|dos|tres|cuatro|cinco|doce|\\d+) de la (madrugada|manana|noche)", "si (escuchas|ves|oyes)", "dicen que", "nadie (sabe|sale|volvio|sobrevivio|llama|responde|habia|estaba)", "al otro lado de", "completamente vaci[ao]", "respirando (cerca|al otro lado|detras|en la oscuridad)", "el pulso (le |se )?(subi|aceler|dispar|detuv)", "se (encendio|abrio|cerro) sol[ao]", "cuenta regresiva", "ultima vez", "puerta se (abrio|cerro)"]
   },
   "target_wpm": [135, 155],
   "loudness_lufs": -14.4,

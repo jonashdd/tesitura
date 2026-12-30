@@ -5,7 +5,7 @@
   "description": "Narración clara de datos curiosos o explicaciones: tono curioso y seguro, ritmo medio, énfasis en cifras y en la revelación del dato.",
   "language_hint": "es",
   "detection": {
-    "keywords": ["sabias", "sab\u00edas", "dato", "curiosidad", "ciencia", "cerebro", "espacio", "universo", "porcentaje", "estudio", "cientificos", "cient\u00edficos", "descubrieron", "bacteria", "oceano", "oc\u00e9ano", "planeta", "tierra", "agujero negro", "cuerpo humano", "millones", "anos", "a\u00f1os", "resulta", "en realidad", "funciona", "historia", "invento", "inventaron"],
+    "keywords": ["sabias", "sab\u00edas", "dato", "curiosidad", "ciencia", "cerebro", "espacio", "universo", "porcentaje", "estudio cientifico", "investigacion", "experimento", "neuronas", "evolucion", "adn", "astronomia", "cientificos", "cient\u00edficos", "descubrieron", "bacteria", "oceano", "oc\u00e9ano", "planeta", "tierra", "agujero negro", "cuerpo humano", "millones", "anos", "a\u00f1os", "resulta", "en realidad", "funciona", "invento", "inventaron"],
     "patterns": ["sabias que", "sab\u00edas que", "por que", "por qu\u00e9", "como funciona", "c\u00f3mo funciona", "resulta que", "\\d+\\s?%", "de cada \\d+", "en realidad", "la razon es", "la raz\u00f3n es"]
   },
   "target_wpm": [155, 178],

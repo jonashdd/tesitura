@@ -1957,12 +1957,65 @@ fn contains_word_starting_with(hay_norm: &str, prefix: &str) -> bool {
 
 fn has_mocking_cue(norm: &str) -> bool {
     const SUBSTRINGS: &[&str] = &[
-        "burla", "burlon", "carcaj", "chiste", "mentiras de pueblo", "sonrisa burlona",
+        "burla",
+        "burlon",
+        "carcaj",
+        "chiste",
+        "mentiras de pueblo",
+        "sonrisa burlona",
+        "risa seca",
+        "risa nerviosa",
+        "forzando una risa",
+        "sonrisa ironica",
+        "sonrisa torcida",
+        "que brillante idea",
+        "que gran idea",
+        "que buena idea",
+        "que genial idea",
+        "que gracioso",
+        "vaya idea",
+        "sarcas",
+        "ironic",
     ];
     const WHOLE_WORDS: &[&str] = &["risa", "risas", "risita", "reia", "reian", "rio", "rieron"];
     contains_any(norm, SUBSTRINGS)
         || contains_word_starting_with(norm, "riend")
         || WHOLE_WORDS.iter().any(|w| contains_whole_word(norm, w))
+}
+
+fn dedup_consecutive_tag(
+    candidate: &'static str,
+    last: Option<&'static str>,
+    niche: &str,
+) -> &'static str {
+    if last != Some(candidate) {
+        return candidate;
+    }
+    match candidate {
+        "[dramatic]" => "[tense]",
+        "[tense]" => {
+            if niche == "animado" {
+                "[excited]"
+            } else {
+                "[dramatic]"
+            }
+        }
+        "[menacing]" => "[dramatic]",
+        "[whisper]" => "[softly]",
+        "[softly]" => "[intimate]",
+        "[intimate]" => "[softly]",
+        "[melancholic]" => "[sad]",
+        "[sad]" => "[melancholic]",
+        "[curious]" => "[confident]",
+        "[confident]" => "[curious]",
+        "[surprised]" => "[awed]",
+        "[awed]" => "[surprised]",
+        "[excited]" => "[amused]",
+        "[amused]" => "[excited]",
+        "[urgent]" => "[dramatic]",
+        "[thoughtful]" => "[tense]",
+        _ => candidate,
+    }
 }
 
 fn find_colon_before_quote(sentence: &str) -> Option<usize> {
@@ -2083,11 +2136,19 @@ pub fn auto_tag_script_with_options(
         return Err(DomainError::EmptyScript);
     }
 
-    const OMINOUS_COLON: &[&str] = &[
-        "noche", "jamas", "nunca", "ceniza", "silencio", "oscuro", "oscuridad", "nadie",
-        "secreto", "regla", "sombra", "diablo", "muerto", "maldito", "sangre", "prohibido",
-        "condicion", "trampa", "raices", "sotano", "puerta", "fantasma", "no mires",
-        "no respondas", "apaga", "no abras", "al oido",
+    const OMINOUS_COLON_PREFIX: &[&str] = &[
+        "regla", "advertencia", "condicion", "secreto", "leyenda", "prohibido", "trampa",
+        "diablo", "ceniza", "raices", "no mires", "no abras", "no respondas", "al oido",
+        "susurr",
+    ];
+    const OMINOUS_COLON_AFTER: &[&str] = &[
+        "si caminas", "jamas", "nunca", "no mires", "no abras", "no toques", "no respondas",
+    ];
+    const IMPLICIT_WHISPER_QUOTE: &[&str] = &[
+        "no apagues", "escucha bien", "escucha esto", "no mires", "no abras",
+        "no te des vuelta", "no digas", "no hagas ruido", "quedate quieto", "quedate quieta",
+        "no contestes", "no respondas", "mira detras", "cierra los ojos", "lo que dejaste",
+        "no voltees", "baja la voz",
     ];
     const RESIGN_ELLIPSIS: &[&str] = &[
         "reclamar", "suyo", "tarde", "nunca", "solo", "murio", "vacia", "perdido", "nadie",
@@ -2107,43 +2168,62 @@ pub fn auto_tag_script_with_options(
         "hambre", "sequia", "frio", "pobre", "agua con sal", "hueso", "sufr", "soledad",
         "cansado", "perdido",
     ];
-    const CLIMAX_ACTION: &[&str] = &[
-        "azoto", "corrio", "rompio", "golpe", "ventana", "techo", "escalera", "grito",
-        "temblo", "estallo",
+    const CLIMAX_SHIFT: &[&str] = &[
+        "pero al ", "pero cuando ", "al revisar", "al abrir", "al mirar", "al voltear",
+        "de pronto", "de repente", "en ese instante", "en ese momento", "el miedo",
+        "se volvio", "se congel", "se detuvo en seco", "estallo", "temblo", "azoto",
+        "corrio", "rompio", "golpe", "grito", "ventana", "techo", "escalera",
     ];
     const TENSE_WORDS: &[&str] = &[
         "pasos", "sombra", "oscuridad", "sotano", "puerta", "detras", "tembl", "noche",
-        "silencio", "lindero", "cuchillo", "peligro", "desaparec", "sangre",
+        "silencio", "lindero", "cuchillo", "peligro", "desaparec", "sangre", "madrugada",
+        "respirando", "respiracion", "imposible", "vacia", "vacio", "pulso", "latido",
+        "encendio solo", "encendio sola", "abrio sola", "abrio solo", "cerro sola",
+        "cerro solo", "al otro lado", "sin nadie", "escalofrio", "miedo", "temor", "aterr",
+        "inquiet", "helado", "espejo", "reflejo", "extrano", "misterio",
     ];
-    const WONDER_WORDS: &[&str] = &[
-        "descubrieron", "descubrio", "increible", "jamas imaginaron", "jamas imagino",
-        "millones", "universo", "resultado", "realidad", "sorpresa", "en realidad",
+    const AWE_REVEAL: &[&str] = &[
+        "asombro", "asombr", "estaba narrando", "palabra por palabra", "no estaba repitiendo",
+        "en realidad", "descubrio", "descubrieron", "increible", "la verdad era",
+        "se dio cuenta", "jamas imagin", "nunca imagin", "todo este tiempo",
+        "siempre habia sido", "era su propia voz", "sorpresa", "millones", "universo",
+        "resultado",
+    ];
+    const EXCITED_WORDS: &[&str] = &[
+        "brutal", "locura", "epico", "legendario", "exploto", "volo", "truco", "reto",
+        "gano", "premio", "wow", "absurdo", "ridiculo", "increible",
     ];
     const EERIE_CLOSING: &[&str] = &[
         "noche", "silencio", "sombra", "nadie", "nunca", "jamas", "oscuridad", "lindero",
         "puerta", "ceniza", "muerto", "diablo", "susurr", "detras", "ventana", "pasos",
-        "secreto", "regla", "sotano",
+        "secreto", "regla", "sotano", "cabina", "respir", "voz", "escribir",
     ];
 
     let mut global_sent_idx = 0usize;
     let mut tags_inserted = 0usize;
     let mut last_tagged_sent_idx: Option<usize> = None;
+    let mut last_tagged_para_idx: Option<usize> = None;
     let mut last_emitted_tag: Option<&'static str> = None;
     let mut grief_toggle = false;
     let mut out_paragraphs: Vec<String> = Vec::with_capacity(para_sentences.len());
 
-    // Macro-Scene Director density: sparse scene transitions (0.22-0.30),
-    // minimum cooldown of 3 sentences between tags, max 1 tag per paragraph,
-    // and ZERO auto-injected static .wav reaction SFX triggers!
-    let density_ratio = match variant {
-        1 => 0.30, // Cinematográfico: dramatic macro beats
-        2 => 0.25, // Íntimo: atmospheric whispers & reflective arcs
-        _ => 0.22, // Equilibrado: clean continuous broadcaster flow
-    };
+    // Scene-Arc Director v2: one primary acting beat per scene/paragraph that carries a
+    // real emotional cue, plus an optional dramatic pause+twist beat in a multi-sentence
+    // closing paragraph. ZERO auto-injected static .wav reaction SFX triggers!
+    let para_count = para_sentences.len();
     let min_budget = if total_sentences >= 4 { 2 } else { 1 };
-    let max_tags_budget = ((total_sentences as f32 * density_ratio).ceil() as usize).max(min_budget);
+    let max_tags_budget = if para_count >= 3 {
+        para_count + 1
+    } else {
+        ((total_sentences as f32 * 0.40).ceil() as usize).max(min_budget)
+    };
+    let twist_pause_tag = match variant {
+        1 => "[pause 500ms]",
+        2 => "[pause 350ms]",
+        _ => "[pause 400ms]",
+    };
 
-    for (_p_idx, sents) in para_sentences.iter().enumerate() {
+    for (p_idx, sents) in para_sentences.iter().enumerate() {
         let mut tagged_sents: Vec<String> = Vec::with_capacity(sents.len());
         let mut para_tags_count = 0usize;
 
@@ -2152,11 +2232,17 @@ pub fn auto_tag_script_with_options(
             let word_cnt = count_words(s);
             let is_first = global_sent_idx == 0;
             let is_last = global_sent_idx + 1 == total_sentences;
+            let is_last_para = p_idx + 1 == para_count;
             let is_quoted = has_dialogue_quote(s) || has_speech_verb_question(&norm, s);
             let mut current = s.clone();
             let mut sentence_got_tag = false;
-            let cooldown_active = last_tagged_sent_idx
-                .is_some_and(|prev| global_sent_idx.saturating_sub(prev) < 3);
+            // Paragraph breaks are scene boundaries: only enforce cooldown inside the same paragraph.
+            let is_new_para_start = s_in_para == 0 && last_tagged_para_idx != Some(p_idx);
+            let is_closing_twist_slot = is_last && is_last_para && sents.len() >= 2;
+            let cooldown_active = !is_new_para_start
+                && !is_closing_twist_slot
+                && last_tagged_sent_idx
+                    .is_some_and(|prev| global_sent_idx.saturating_sub(prev) < 2);
 
             // Preserve explicit vocal-cue tags converted by `clean_editorial_script` (e.g. `(susurrando)` -> `[whisper]`)
             if let Some(m) = tag_token_re().find(&current) {
@@ -2171,6 +2257,17 @@ pub fn auto_tag_script_with_options(
                         "dramatic" => Some("[dramatic]"),
                         "tense" => Some("[tense]"),
                         "softly" => Some("[softly]"),
+                        "awed" => Some("[awed]"),
+                        "menacing" => Some("[menacing]"),
+                        "urgent" => Some("[urgent]"),
+                        "intimate" => Some("[intimate]"),
+                        "melancholic" => Some("[melancholic]"),
+                        "sad" => Some("[sad]"),
+                        "curious" => Some("[curious]"),
+                        "confident" => Some("[confident]"),
+                        "excited" => Some("[excited]"),
+                        "amused" => Some("[amused]"),
+                        "surprised" => Some("[surprised]"),
                         _ => last_emitted_tag,
                     };
                 }
@@ -2210,11 +2307,15 @@ pub fn auto_tag_script_with_options(
                 last_emitted_tag = Some(open_tag);
             }
 
-            // 2. Ominous colon / whisper reveal (ALWAYS tag explicit warnings/rules!)
+            // 2. Ominous colon / explicit warning reveal (requires rule/warning cue before ':' or command after ':')
             if !sentence_got_tag && !is_quoted && para_tags_count < 1 {
                 if let Some(colon_pos) = find_unquoted_colon(&current) {
-                    if contains_any(&norm, OMINOUS_COLON) {
-                        let reveal_tag = match variant {
+                    let prefix_norm = strip_accents_lower(&current[..colon_pos]);
+                    let after_norm = strip_accents_lower(&current[colon_pos + 1..]);
+                    if contains_any(&prefix_norm, OMINOUS_COLON_PREFIX)
+                        || contains_any(&after_norm, OMINOUS_COLON_AFTER)
+                    {
+                        let raw_reveal = match variant {
                             1 => match playbook.id.as_str() {
                                 "terror" | "dilema" => "[menacing]",
                                 "curiosidad" => "[surprised]",
@@ -2230,6 +2331,8 @@ pub fn auto_tag_script_with_options(
                                 _ => "[dramatic]",
                             },
                         };
+                        let reveal_tag =
+                            dedup_consecutive_tag(raw_reveal, last_emitted_tag, &playbook.id);
                         let head = current[..=colon_pos].trim_end();
                         let tail = current[colon_pos + 1..].trim_start();
                         current = format!("{head} {reveal_tag} {tail}");
@@ -2244,7 +2347,7 @@ pub fn auto_tag_script_with_options(
             // 3. Quoted character dialogue (ALWAYS tag & split right AFTER ':' before opening quote!)
             if !sentence_got_tag && is_quoted && para_tags_count < 1 {
                 let mut is_priority_quote = true;
-                let char_tag = if has_mocking_cue(&norm)
+                let raw_char_tag = if has_mocking_cue(&norm)
                     || contains_any(&norm, &["idiota", "bonito", "sonri"])
                 {
                     "[sarcastic]"
@@ -2274,6 +2377,14 @@ pub fn auto_tag_script_with_options(
                     ],
                 ) {
                     "[whisper]"
+                } else if matches!(playbook.id.as_str(), "terror" | "dilema" | "historia_real")
+                    && contains_any(&norm, IMPLICIT_WHISPER_QUOTE)
+                {
+                    if variant == 1 {
+                        "[menacing]"
+                    } else {
+                        "[whisper]"
+                    }
                 } else if contains_any(
                     &norm,
                     &["sereno", "serena", "tranquilo", "tranquila", "calma", "suave"],
@@ -2303,16 +2414,15 @@ pub fn auto_tag_script_with_options(
                     match variant {
                         1 => "[menacing]",
                         2 => "[softly]",
-                        _ => {
-                            if last_emitted_tag == Some("[dramatic]") {
-                                "[tense]"
-                            } else {
-                                "[dramatic]"
-                            }
-                        }
+                        _ => "[dramatic]",
                     }
                 };
                 if is_priority_quote || !cooldown_active {
+                    let char_tag = if is_priority_quote {
+                        raw_char_tag
+                    } else {
+                        dedup_consecutive_tag(raw_char_tag, last_emitted_tag, &playbook.id)
+                    };
                     if let Some(colon_pos) = find_colon_before_quote(&current) {
                         let head = current[..=colon_pos].trim_end();
                         let tail = current[colon_pos + 1..].trim_start();
@@ -2354,7 +2464,7 @@ pub fn auto_tag_script_with_options(
             {
                 if let Some((_, ell_end)) = find_mid_ellipsis_split(&current) {
                     let after_norm = strip_accents_lower(&current[ell_end..]);
-                    let pivot_tag = match variant {
+                    let raw_pivot = match variant {
                         1 => {
                             if contains_any(&after_norm, SHOCK_ELLIPSIS)
                                 || contains_any(&after_norm, DANGER_ELLIPSIS)
@@ -2382,13 +2492,13 @@ pub fn auto_tag_script_with_options(
                                 "[tense]"
                             } else if contains_any(&after_norm, IRONIC_ELLIPSIS) {
                                 "[sarcastic]"
-                            } else if last_emitted_tag == Some("[dramatic]") {
-                                "[tense]"
                             } else {
                                 "[dramatic]"
                             }
                         }
                     };
+                    let pivot_tag =
+                        dedup_consecutive_tag(raw_pivot, last_emitted_tag, &playbook.id);
                     let head = current[..ell_end].trim_end();
                     let tail = current[ell_end..].trim_start();
                     current = format!("{head} {pivot_tag} {tail}");
@@ -2399,69 +2509,130 @@ pub fn auto_tag_script_with_options(
                 }
             }
 
-            // 5. Closing beat & selective macro body mood transition
-            if !sentence_got_tag
-                && !cooldown_active
-                && para_tags_count < 1
-                && tags_inserted < max_tags_budget
-            {
-                if is_last && total_sentences >= 3 {
-                    let closing_tag = match variant {
-                        1 => match playbook.id.as_str() {
-                            "terror" | "dilema" => {
-                                if contains_any(&norm, EERIE_CLOSING) {
-                                    "[menacing]"
-                                } else {
-                                    "[dramatic]"
+            // 5. Closing beat & scene-level body mood transitions across all 5 niches
+            if !sentence_got_tag && !cooldown_active && tags_inserted < max_tags_budget {
+                let has_twist_cue = contains_any(&norm, AWE_REVEAL)
+                    || contains_any(&norm, EERIE_CLOSING)
+                    || find_unquoted_colon(&current).is_some()
+                    || contains_any(&norm, &["no estaba", "pero ", "sin embargo"]);
+
+                if is_last && total_sentences >= 3 && sents.len() >= 2 && para_tags_count == 1 && has_twist_cue {
+                    let raw_closing = if contains_any(&norm, AWE_REVEAL) {
+                        "[awed]"
+                    } else {
+                        match variant {
+                            1 => match playbook.id.as_str() {
+                                "terror" | "dilema" => {
+                                    if contains_any(&norm, EERIE_CLOSING) {
+                                        "[menacing]"
+                                    } else {
+                                        "[dramatic]"
+                                    }
                                 }
-                            }
-                            "animado" => "[excited]",
-                            "curiosidad" => "[confident]",
-                            _ => "[dramatic]",
-                        },
-                        2 => match playbook.id.as_str() {
-                            "terror" | "dilema" => "[whisper]",
-                            "historia_real" => "[melancholic]",
-                            _ => "[intimate]",
-                        },
-                        _ => match playbook.id.as_str() {
-                            "terror" | "dilema" => {
-                                if contains_any(&norm, EERIE_CLOSING) {
-                                    "[whisper]"
-                                } else {
-                                    "[dramatic]"
+                                "animado" => "[excited]",
+                                "curiosidad" => "[confident]",
+                                _ => "[dramatic]",
+                            },
+                            2 => match playbook.id.as_str() {
+                                "terror" | "dilema" => "[whisper]",
+                                "historia_real" => "[melancholic]",
+                                _ => "[intimate]",
+                            },
+                            _ => match playbook.id.as_str() {
+                                "terror" | "dilema" => {
+                                    if contains_any(&norm, EERIE_CLOSING) {
+                                        "[whisper]"
+                                    } else {
+                                        "[dramatic]"
+                                    }
                                 }
-                            }
-                            "historia_real" => "[dramatic]",
-                            "curiosidad" => {
-                                if contains_any(&norm, WONDER_WORDS) {
-                                    "[awed]"
-                                } else {
-                                    "[confident]"
-                                }
-                            }
-                            "animado" => "[excited]",
-                            _ => "[confident]",
-                        },
+                                "historia_real" => "[dramatic]",
+                                "curiosidad" => "[confident]",
+                                "animado" => "[excited]",
+                                _ => "[confident]",
+                            },
+                        }
                     };
+                    let closing_tag =
+                        dedup_consecutive_tag(raw_closing, last_emitted_tag, &playbook.id);
+                    current = format!("{twist_pause_tag} {closing_tag} {current}");
+                    tags_inserted += 1;
+                    para_tags_count += 1;
+                    sentence_got_tag = true;
+                    last_emitted_tag = Some(closing_tag);
+                } else if is_last && total_sentences >= 3 && para_tags_count == 0 {
+                    let raw_closing = if contains_any(&norm, AWE_REVEAL) {
+                        "[awed]"
+                    } else {
+                        match variant {
+                            1 => match playbook.id.as_str() {
+                                "terror" | "dilema" => {
+                                    if contains_any(&norm, EERIE_CLOSING) {
+                                        "[menacing]"
+                                    } else {
+                                        "[dramatic]"
+                                    }
+                                }
+                                "animado" => "[excited]",
+                                "curiosidad" => "[confident]",
+                                _ => "[dramatic]",
+                            },
+                            2 => match playbook.id.as_str() {
+                                "terror" | "dilema" => "[whisper]",
+                                "historia_real" => "[melancholic]",
+                                _ => "[intimate]",
+                            },
+                            _ => match playbook.id.as_str() {
+                                "terror" | "dilema" => {
+                                    if contains_any(&norm, EERIE_CLOSING) {
+                                        "[whisper]"
+                                    } else {
+                                        "[dramatic]"
+                                    }
+                                }
+                                "historia_real" => "[dramatic]",
+                                "curiosidad" => {
+                                    if contains_any(&norm, AWE_REVEAL) {
+                                        "[awed]"
+                                    } else {
+                                        "[confident]"
+                                    }
+                                }
+                                "animado" => "[excited]",
+                                _ => "[confident]",
+                            },
+                        }
+                    };
+                    let closing_tag =
+                        dedup_consecutive_tag(raw_closing, last_emitted_tag, &playbook.id);
                     current = format!("{closing_tag} {current}");
                     tags_inserted += 1;
                     para_tags_count += 1;
                     sentence_got_tag = true;
                     last_emitted_tag = Some(closing_tag);
-                } else if s_in_para == 0 && !is_last {
-                    let body_tag = match variant {
+                } else if s_in_para == 0 && para_tags_count < 1 && (!is_last || sents.len() >= 2) {
+                    let raw_body_tag = match variant {
                         1 => {
-                            if contains_any(&norm, CLIMAX_ACTION) {
-                                Some("[urgent]")
+                            if contains_any(&norm, CLIMAX_SHIFT) {
+                                if is_last_para && sents.len() >= 2 {
+                                    Some("[dramatic]")
+                                } else {
+                                    Some("[urgent]")
+                                }
                             } else if contains_any(&norm, TENSE_WORDS) {
                                 Some("[tense]")
                             } else if contains_any(&norm, GRIEF_STRONG) {
                                 Some("[dramatic]")
                             } else if contains_any(&norm, HARDSHIP_WORDS) {
                                 Some("[tense]")
-                            } else if contains_any(&norm, WONDER_WORDS) {
+                            } else if contains_any(&norm, AWE_REVEAL) {
                                 Some("[surprised]")
+                            } else if contains_any(&norm, EXCITED_WORDS)
+                                || (playbook.id == "animado" && current.contains('!'))
+                            {
+                                Some("[excited]")
+                            } else if playbook.id == "curiosidad" && current.contains('?') {
+                                Some("[curious]")
                             } else {
                                 None
                             }
@@ -2471,12 +2642,16 @@ pub fn auto_tag_script_with_options(
                                 || contains_any(&norm, HARDSHIP_WORDS)
                             {
                                 Some("[melancholic]")
+                            } else if contains_any(&norm, CLIMAX_SHIFT) {
+                                Some("[intimate]")
                             } else if contains_any(&norm, TENSE_WORDS) {
                                 Some("[softly]")
-                            } else if contains_any(&norm, CLIMAX_ACTION) {
-                                Some("[intimate]")
-                            } else if contains_any(&norm, WONDER_WORDS) {
+                            } else if contains_any(&norm, AWE_REVEAL) {
                                 Some("[awed]")
+                            } else if contains_any(&norm, EXCITED_WORDS) {
+                                Some("[amused]")
+                            } else if playbook.id == "curiosidad" && current.contains('?') {
+                                Some("[thoughtful]")
                             } else {
                                 None
                             }
@@ -2487,26 +2662,29 @@ pub fn auto_tag_script_with_options(
                                 Some(if grief_toggle { "[sad]" } else { "[melancholic]" })
                             } else if contains_any(&norm, HARDSHIP_WORDS) {
                                 Some("[melancholic]")
-                            } else if contains_any(&norm, CLIMAX_ACTION) {
-                                Some(if last_emitted_tag == Some("[dramatic]") {
-                                    "[tense]"
-                                } else {
-                                    "[dramatic]"
-                                })
-                            } else if contains_any(&norm, WONDER_WORDS) {
+                            } else if contains_any(&norm, CLIMAX_SHIFT) {
+                                Some("[dramatic]")
+                            } else if contains_any(&norm, AWE_REVEAL) {
                                 Some(if current.contains('?') {
                                     "[curious]"
                                 } else {
                                     "[awed]"
                                 })
+                            } else if contains_any(&norm, EXCITED_WORDS)
+                                || (playbook.id == "animado" && current.contains('!'))
+                            {
+                                Some("[excited]")
                             } else if contains_any(&norm, TENSE_WORDS) {
                                 Some("[tense]")
+                            } else if playbook.id == "curiosidad" && current.contains('?') {
+                                Some("[curious]")
                             } else {
                                 None
                             }
                         }
                     };
-                    if let Some(tag) = body_tag {
+                    if let Some(raw_tag) = raw_body_tag {
+                        let tag = dedup_consecutive_tag(raw_tag, last_emitted_tag, &playbook.id);
                         current = format!("{tag} {current}");
                         tags_inserted += 1;
                         para_tags_count += 1;
@@ -2518,6 +2696,7 @@ pub fn auto_tag_script_with_options(
 
             if sentence_got_tag {
                 last_tagged_sent_idx = Some(global_sent_idx);
+                last_tagged_para_idx = Some(p_idx);
             }
             tagged_sents.push(current);
             global_sent_idx += 1;

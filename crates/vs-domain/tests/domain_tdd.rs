@@ -496,6 +496,69 @@ fn inline_audio_tags_parse_aliases_stacked_pauses_gain_and_never_leak_brackets()
 }
 
 #[test]
+fn scene_arc_auto_tagger_directs_la_cabina_vacia_and_all_niches_coherently() {
+    use vs_domain::tags::auto_tag_script_with_options;
+
+    let catalog = PlaybookCatalog::load_from_dir(&playbooks_dir()).expect("load playbooks");
+
+    let cabina = concat!(
+        "A las tres de la mañana nadie llama a una puerta con buenas noticias. O al menos eso repetía Elena cada vez que cerraba el estudio de sonido.\n\n",
+        "Aquella madrugada, el medidor de audio se encendió solo con una señal totalmente imposible: alguien estaba respirando al otro lado de la cabina completamente vacía.\n\n",
+        "«No apagues la grabación todavía. Escucha bien lo que dejaste abierto.»\n\n",
+        "«Qué brillante idea quedarme sola hasta tarde», dijo ella, forzando una risa seca mientras el pulso le subía al cuello.\n\n",
+        "Pero al revisar la onda en pantalla, el miedo se volvió puro asombro. La grabación no estaba repitiendo su voz: estaba narrando, palabra por palabra, la historia que ella todavía no se atrevía a escribir."
+    );
+
+    let p0 = auto_tag_script_with_options(cabina, Some("auto"), &catalog, true, 0).unwrap();
+    assert_eq!(p0.niche, "terror", "La cabina vacía must classify as terror, got {}", p0.niche);
+    assert!(p0.tagged_text.starts_with("[thoughtful] "), "got:\n{}", p0.tagged_text);
+    assert!(p0.tagged_text.contains("[tense] Aquella madrugada"), "got:\n{}", p0.tagged_text);
+    assert!(p0.tagged_text.contains("[whisper] «No apagues"), "got:\n{}", p0.tagged_text);
+    assert!(p0.tagged_text.contains("[sarcastic] «Qué brillante idea"), "got:\n{}", p0.tagged_text);
+    assert!(p0.tagged_text.contains("[dramatic] Pero al revisar"), "got:\n{}", p0.tagged_text);
+    assert!(
+        p0.tagged_text.contains("[pause 400ms] [awed] La grabación"),
+        "expected closing pause + [awed] twist, got:\n{}",
+        p0.tagged_text
+    );
+    for forbidden in ["[sighs]", "[chuckles]", "[breath]", "[gasp]", "[nervous_laugh]"] {
+        assert!(!p0.tagged_text.contains(forbidden), "unexpected {forbidden} in:\n{}", p0.tagged_text);
+    }
+
+    // 100% idempotent on same pass_variant
+    let p0_again = auto_tag_script_with_options(&p0.tagged_text, Some("auto"), &catalog, true, 0).unwrap();
+    assert_eq!(p0_again.tagged_text, p0.tagged_text);
+
+    // Distinct coherent acting passes
+    let p1 = auto_tag_script_with_options(&p0.tagged_text, Some("auto"), &catalog, true, 1).unwrap();
+    let p2 = auto_tag_script_with_options(&p0.tagged_text, Some("auto"), &catalog, true, 2).unwrap();
+    assert_ne!(p1.tagged_text, p0.tagged_text);
+    assert_ne!(p2.tagged_text, p0.tagged_text);
+    assert_ne!(p2.tagged_text, p1.tagged_text);
+
+    // Curiosidad multi-paragraph script
+    let cur = concat!(
+        "¿Sabías que tu cerebro consume el 20% de toda tu energía?\n\n",
+        "Los científicos descubrieron que incluso dormido, millones de neuronas siguen trabajando sin descanso.\n\n",
+        "En realidad, el resultado explica por qué un sueño profundo cambia tu memoria."
+    );
+    let cur_res = auto_tag_script_with_options(cur, Some("auto"), &catalog, true, 0).unwrap();
+    assert_eq!(cur_res.niche, "curiosidad");
+    assert!(cur_res.tags_inserted >= 3, "expected full arc tags on curiosity script: {}", cur_res.tagged_text);
+
+    // Animado multi-paragraph script
+    let anim = concat!(
+        "¡No vas a creer este truco épico que se volvió una locura!\n\n",
+        "¡En 5 segundos explotó todo y el reto ganó un premio brutal!\n\n",
+        "¡Fue literalmente el experimento más absurdo del año!"
+    );
+    let anim_res = auto_tag_script_with_options(anim, Some("auto"), &catalog, true, 0).unwrap();
+    assert_eq!(anim_res.niche, "animado");
+    assert!(anim_res.tags_inserted >= 2, "expected energetic arc tags: {}", anim_res.tagged_text);
+    assert!(!anim_res.tagged_text.contains("[whisper]"));
+}
+
+#[test]
 fn auto_tagger_inserts_tasteful_dramatic_beats_and_is_idempotent() {
     use vs_domain::tags::auto_tag_script;
 
@@ -527,8 +590,8 @@ fn auto_tagger_inserts_tasteful_dramatic_beats_and_is_idempotent() {
         first.tagged_text
     );
     assert!(
-        first.tags_inserted >= 2 && first.tags_inserted <= 4,
-        "expected macro-level tag density (2..=4 on 9 sentences), got {} in:\n{}",
+        first.tags_inserted >= 3 && first.tags_inserted <= 6,
+        "expected scene-arc tag density (3..=6 on 6-paragraph Santa Elena), got {} in:\n{}",
         first.tags_inserted,
         first.tagged_text
     );
