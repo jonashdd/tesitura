@@ -14,7 +14,7 @@ Del otro lado del alambre, don Germán ya había corrido los postes dos veces pa
 
 Esa noche, al ver a su esposa Lucía hervir agua con sal para engañar el estómago, Mateo agarró su sombrero y salió hacia el lindero.`;
 
-const MAX_UPLOAD_BYTES = 90 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 1500 * 1024 * 1024;
 const DRAFT_STORAGE_KEY = "vs_studio_draft_v1";
 
 function formatRecClock(seconds) {
@@ -220,6 +220,19 @@ async function apiJson(url, options = {}) {
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function apiStreamFile(url, file) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1472,19 +1485,16 @@ class VoiceStudioApp {
   async uploadVoiceLoraFile(voiceId, file) {
     if (!voiceId || !file) return;
     if (file.size > MAX_UPLOAD_BYTES) {
-      showToast("El archivo supera el límite de 90 MB.", "error");
+      showToast("El archivo supera el límite de 1.5 GB.", "error");
       return;
     }
     try {
-      showToast("Subiendo audio para entrenar LoRA...", "info");
-      const audioBase64 = await fileToBase64(file);
-      const job = await apiJson(`/api/voices/${encodeURIComponent(voiceId)}/lora/train`, {
-        method: "POST",
-        body: JSON.stringify({
-          filename: file.name,
-          audio_base64: audioBase64,
-        }),
-      });
+      showToast("Subiendo archivo y extrayendo audio para entrenar LoRA...", "info");
+      const params = new URLSearchParams({ filename: file.name || "media.mp4" });
+      const job = await apiStreamFile(
+        `/api/voices/${encodeURIComponent(voiceId)}/lora/train-file?${params.toString()}`,
+        file
+      );
       this.startLoraPolling(job);
       showToast("Entrenamiento LoRA iniciado (~2–4 min en GPU)", "ok");
     } catch (err) {
@@ -1535,7 +1545,7 @@ class VoiceStudioApp {
               ${isRecThis ? `<span class="rec-dot"></span>■ <span class="rec-timer">${formatRecClock(this.state.micElapsedSec)}</span>` : `🎙 Grabar`}
             </button>
             <button type="button" class="btn-subtle sm" data-action="upload-pack-style" data-voice-id="${escapeHtml(v.id)}" data-style-key="${escapeHtml(def.key)}" ${busy || Boolean(this.state.micRecordingTarget) ? "disabled" : ""}>
-              ${busy ? "Subiendo..." : "Subir MP3/WAV"}
+              ${busy ? "Subiendo..." : "Subir Audio/Video"}
             </button>
             ${configured ? `<button type="button" class="btn-mini danger" data-action="delete-pack-style" data-voice-id="${escapeHtml(v.id)}" data-style-key="${escapeHtml(def.key)}">Quitar</button>` : ""}
           </div>
@@ -1570,7 +1580,7 @@ class VoiceStudioApp {
               ${isRecThis ? `<span class="rec-dot"></span>■ <span class="rec-timer">${formatRecClock(this.state.micElapsedSec)}</span>` : `🎙 Grabar`}
             </button>
             <button type="button" class="btn-subtle sm" data-action="upload-pack-reaction" data-voice-id="${escapeHtml(v.id)}" data-reaction-key="${escapeHtml(def.key)}" ${busy || Boolean(this.state.micRecordingTarget) ? "disabled" : ""}>
-              ${busy ? "Subiendo..." : "Subir MP3/WAV"}
+              ${busy ? "Subiendo..." : "Subir Audio/Video"}
             </button>
             ${configured ? `<button type="button" class="btn-mini danger" data-action="delete-pack-reaction" data-voice-id="${escapeHtml(v.id)}" data-reaction-key="${escapeHtml(def.key)}">Quitar</button>` : ""}
           </div>
@@ -1596,7 +1606,7 @@ class VoiceStudioApp {
           <span class="status-pill ${hasLora ? "ok" : ""}">${hasLora ? "LoRA activo" : "Base puro"}</span>
         </div>
         <div class="lora-train-box">
-          <div class="pack-row-ref">Subí 5+ min de voz limpia con emociones reales (sin música). Entrena ~70 MB en GPU y mejora naturalidad sin perder timbre.</div>
+          <div class="pack-row-ref">Subí 5+ min de audio o video (MP4/MOV/MP3/WAV) con voz limpia y emociones reales (sin música). Extrae el audio solo y entrena ~70 MB en GPU.</div>
           ${
             isTrainingThis
               ? `<div class="lora-job-inline">
@@ -2451,106 +2461,8 @@ class VoiceStudioApp {
     this.state.micRecordingTarget = null;
     this.state.micElapsedSec = 0;
     this.updateUploadMicUi();
-    this.renderLoraActiveBanner();
     if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
       this.renderVoicePackModal();
-    }
-  }
-
-  renderLoraActiveBanner() {
-    const banner = document.getElementById("lora-active-banner");
-    if (!banner) return;
-    const job = this.state.activeLoraJob;
-    if (!job || !["queued", "running"].includes(job.status)) {
-      banner.hidden = true;
-      banner.innerHTML = "";
-      return;
-    }
-    banner.hidden = false;
-    banner.innerHTML = `
-      <div class="lora-banner-top">
-        <span><strong>Entrenando LoRA:</strong> ${escapeHtml(job.voice_name || job.voice_id)} · ${escapeHtml(job.phase || "Procesando...")}</span>
-        <div class="lora-banner-right">
-          <span class="lora-pct">${Math.round(job.percent || 0)}%</span>
-          <button type="button" class="btn-mini danger" data-action="cancel-lora-job" data-job-id="${escapeHtml(job.job_id)}">Cancelar</button>
-        </div>
-      </div>
-      <div class="lora-progress-track"><div class="lora-progress-fill" style="width:${Math.min(100, Math.max(2, Math.round(job.percent || 0)))}%"></div></div>
-    `;
-  }
-
-  startLoraPolling(job) {
-    if (!job || !job.job_id) return;
-    this.state.activeLoraJob = job;
-    if (this.state.loraPollTimer) {
-      clearTimeout(this.state.loraPollTimer);
-      this.state.loraPollTimer = null;
-    }
-    this.renderLoraActiveBanner();
-    if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
-      this.renderVoicePackModal();
-    }
-    const poll = async () => {
-      try {
-        const updated = await apiJson(`/api/lora/jobs/${encodeURIComponent(job.job_id)}`);
-        this.state.activeLoraJob = updated;
-        this.renderLoraActiveBanner();
-        if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
-          this.renderVoicePackModal();
-        }
-        if (updated.status === "completed") {
-          this.state.voices = await apiJson("/api/voices");
-          this.state.activeLoraJob = null;
-          this.renderLoraActiveBanner();
-          this.renderSelectedVoice();
-          this.renderVoicesView();
-          const mins = updated.audio_minutes ? ` · ${updated.audio_minutes} min` : "";
-          const clips = updated.clips_count ? `${updated.clips_count} clips${mins}` : "listo";
-          showToast(`LoRA de "${updated.voice_name}" listo (${clips})`, "ok");
-          return;
-        }
-        if (updated.status === "failed") {
-          this.state.activeLoraJob = null;
-          this.renderLoraActiveBanner();
-          this.renderVoicesView();
-          showToast(`Error entrenando LoRA: ${updated.error || updated.phase}`, "error");
-          return;
-        }
-        if (updated.status === "cancelled") {
-          this.state.activeLoraJob = null;
-          this.renderLoraActiveBanner();
-          this.renderVoicesView();
-          showToast("Entrenamiento LoRA cancelado", "info");
-          return;
-        }
-        this.state.loraPollTimer = setTimeout(poll, 2000);
-      } catch (err) {
-        this.state.loraPollTimer = setTimeout(poll, 3500);
-      }
-    };
-    this.state.loraPollTimer = setTimeout(poll, 1500);
-  }
-
-  async uploadVoiceLoraFile(voiceId, file) {
-    if (!voiceId || !file) return;
-    if (file.size > MAX_UPLOAD_BYTES) {
-      showToast("El archivo supera el límite de 90 MB.", "error");
-      return;
-    }
-    try {
-      showToast("Subiendo audio para entrenar LoRA...", "info");
-      const audioBase64 = await fileToBase64(file);
-      const job = await apiJson(`/api/voices/${encodeURIComponent(voiceId)}/lora/train`, {
-        method: "POST",
-        body: JSON.stringify({
-          filename: file.name,
-          audio_base64: audioBase64,
-        }),
-      });
-      this.startLoraPolling(job);
-      showToast("Entrenamiento LoRA iniciado (~2–4 min en GPU)", "ok");
-    } catch (err) {
-      showToast(`Error iniciando LoRA: ${err.message}`, "error");
     }
   }
 
@@ -2698,36 +2610,24 @@ class VoiceStudioApp {
   async uploadVoicePackFile(target, file) {
     if (!file || !target) return;
     if (file.size > MAX_UPLOAD_BYTES) {
-      showToast("El archivo supera el límite de 90 MB.", "error");
+      showToast("El archivo supera el límite de 1.5 GB.", "error");
       return;
     }
     this.state.packBusySlot = `${target.kind}:${target.key}`;
     this.renderVoicePackModal();
     try {
-      const audioBase64 = await fileToBase64(file);
+      const params = new URLSearchParams({ filename: file.name || "media.mp4" });
       if (target.kind === "style") {
-        const res = await apiJson(
-          `/api/voices/${encodeURIComponent(target.voiceId)}/styles/${encodeURIComponent(target.key)}`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              filename: file.name,
-              audio_base64: audioBase64,
-            }),
-          }
+        const res = await apiStreamFile(
+          `/api/voices/${encodeURIComponent(target.voiceId)}/styles/${encodeURIComponent(target.key)}/upload-file?${params.toString()}`,
+          file
         );
         const iclNote = res.auto_transcribed ? " · Whisper transcribió ICL" : "";
         showToast(`Estilo "${target.key}" guardado (${res.duration_sec}s${iclNote})`, "ok");
       } else {
-        const res = await apiJson(
-          `/api/voices/${encodeURIComponent(target.voiceId)}/reactions/${encodeURIComponent(target.key)}`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              filename: file.name,
-              audio_base64: audioBase64,
-            }),
-          }
+        const res = await apiStreamFile(
+          `/api/voices/${encodeURIComponent(target.voiceId)}/reactions/${encodeURIComponent(target.key)}/upload-file?${params.toString()}`,
+          file
         );
         showToast(`Reacción "${target.key}" guardada (${res.duration_sec}s)`, "ok");
       }
@@ -2821,14 +2721,18 @@ class VoiceStudioApp {
       this.state.pendingUploadFile = null;
       document.getElementById("inp-up-file").value = "";
       showToast(
-        `El archivo pesa ${(file.size / (1024 * 1024)).toFixed(1)} MB y supera el límite de 90 MB.`,
+        `El archivo pesa ${(file.size / (1024 * 1024)).toFixed(1)} MB y supera el límite de 1.5 GB.`,
         "error"
       );
       return;
     }
     this.state.pendingUploadFile = file;
+    const sizeLabel =
+      file.size >= 1024 * 1024
+        ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+        : `${(file.size / 1024).toFixed(0)} KB`;
     document.getElementById("dropzone-label").innerHTML =
-      `<strong>${escapeHtml(file.name)}</strong> (${(file.size / 1024).toFixed(0)} KB)<br/><span>Listo para normalizar a 48 kHz mono.</span>`;
+      `<strong>${escapeHtml(file.name)}</strong> (${sizeLabel})<br/><span>Listo: se extrae y normaliza el audio automáticamente.</span>`;
   }
 
   openEditVoiceModal(voiceId) {
@@ -3243,31 +3147,27 @@ class VoiceStudioApp {
         return;
       }
       if (!file) {
-        showToast("Elegí un archivo de audio (MP3, WAV, M4A, OGG o FLAC).", "error");
+        showToast("Elegí un archivo de audio o video (MP4, MOV, MP3, WAV...).", "error");
         return;
       }
       if (file.size > MAX_UPLOAD_BYTES) {
-        showToast("El archivo supera el límite de 90 MB.", "error");
+        showToast("El archivo supera el límite de 1.5 GB.", "error");
         return;
       }
 
       const btn = document.getElementById("btn-submit-upload");
       btn.disabled = true;
-      btn.textContent = "Normalizando audio...";
+      btn.textContent = "Extrayendo y normalizando audio...";
       try {
-        const audioBase64 = await fileToBase64(file);
-        const res = await apiJson("/api/voices/upload", {
-          method: "POST",
-          body: JSON.stringify({
-            name,
-            filename: file.name,
-            audio_base64: audioBase64,
-            language,
-            instruct,
-            ref_text: refText,
-            train_lora: trainLora,
-          }),
+        const params = new URLSearchParams({
+          name,
+          filename: file.name || "media.mp4",
+          language,
+          train_lora: trainLora ? "true" : "false",
         });
+        if (instruct) params.set("instruct", instruct);
+        if (refText) params.set("ref_text", refText);
+        const res = await apiStreamFile(`/api/voices/upload-file?${params.toString()}`, file);
         document.getElementById("modal-upload-voice").hidden = true;
         document.getElementById("form-upload-voice").reset();
         this.state.pendingUploadFile = null;
@@ -3278,7 +3178,7 @@ class VoiceStudioApp {
           previewEl.hidden = true;
         }
         document.getElementById("dropzone-label").innerHTML =
-          `<strong>Elegí un archivo de audio</strong> o arrastralo acá.<br/><span>Se normaliza a 48 kHz mono para referencia inmediata. Con 5+ min limpios podés entrenar su LoRA abajo.</span>`;
+          `<strong>Elegí un audio o video (MP4, MOV, MP3, WAV...)</strong> o arrastralo acá.<br/><span>Extrae y normaliza el audio automáticamente a 48 kHz mono (sin convertir aparte).</span>`;
 
         this.state.voices = await apiJson("/api/voices");
         this.state.selectedVoiceId = res.voice.id;

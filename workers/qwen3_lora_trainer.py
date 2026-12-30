@@ -96,6 +96,10 @@ def _ffmpeg_to_24k_mono(src: str, dst: str) -> None:
             "-i",
             src,
             "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            "0:a:0",
             "-ar",
             "24000",
             "-ac",
@@ -110,6 +114,10 @@ def _ffmpeg_to_24k_mono(src: str, dst: str) -> None:
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
+        if "matches no streams" in err or "does not contain any stream" in err or "Stream map" in err:
+            raise ValueError(
+                "El archivo de video no contiene pista de audio (verificá que tenga sonido)."
+            )
         raise RuntimeError(f"FFmpeg no pudo convertir el audio a 24 kHz mono: {err}")
 
 

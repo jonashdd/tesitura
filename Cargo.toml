@@ -21,6 +21,7 @@ base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "sync", "fs", "io-util", "time", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
+http-body-util = "0.1"
 axum = { version = "0.8", features = ["json", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }

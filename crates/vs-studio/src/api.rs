@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -12,8 +12,9 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use chrono::Utc;
+use http_body_util::BodyExt;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
 
@@ -31,6 +32,7 @@ use crate::app::{GenerateSpeechInput, RerollPhraseInput, StudioApp, VoiceDesignI
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
 const APP_JS: &str = include_str!("../web/app.js");
+const MAX_STREAM_UPLOAD_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
 
 struct ApiError(StatusCode, String);
 
@@ -94,6 +96,11 @@ pub fn build_router(app: Arc<StudioApp>) -> Router {
         )
         .route("/api/voices", get(api_list_voices).post(api_create_voice))
         .route("/api/voices/upload", post(api_upload_voice))
+        .route(
+            "/api/voices/upload-file",
+            post(api_upload_voice_stream)
+                .layer(DefaultBodyLimit::max(MAX_STREAM_UPLOAD_BYTES as usize)),
+        )
         .route("/api/voices/design", post(api_design_voice))
         .route(
             "/api/voices/{id}",
@@ -105,6 +112,11 @@ pub fn build_router(app: Arc<StudioApp>) -> Router {
             post(api_upsert_voice_style).delete(api_delete_voice_style),
         )
         .route(
+            "/api/voices/{id}/styles/{style_key}/upload-file",
+            post(api_upsert_voice_style_stream)
+                .layer(DefaultBodyLimit::max(MAX_STREAM_UPLOAD_BYTES as usize)),
+        )
+        .route(
             "/api/voices/{id}/styles/{style_key}/preview",
             get(api_voice_style_preview),
         )
@@ -113,10 +125,20 @@ pub fn build_router(app: Arc<StudioApp>) -> Router {
             post(api_upsert_voice_reaction).delete(api_delete_voice_reaction),
         )
         .route(
+            "/api/voices/{id}/reactions/{reaction_key}/upload-file",
+            post(api_upsert_voice_reaction_stream)
+                .layer(DefaultBodyLimit::max(MAX_STREAM_UPLOAD_BYTES as usize)),
+        )
+        .route(
             "/api/voices/{id}/reactions/{reaction_key}/preview",
             get(api_voice_reaction_preview),
         )
         .route("/api/voices/{id}/lora/train", post(api_train_voice_lora))
+        .route(
+            "/api/voices/{id}/lora/train-file",
+            post(api_train_voice_lora_stream)
+                .layer(DefaultBodyLimit::max(MAX_STREAM_UPLOAD_BYTES as usize)),
+        )
         .route("/api/voices/{id}/lora", delete(api_delete_voice_lora))
         .route("/api/lora/jobs", get(api_list_lora_jobs))
         .route("/api/lora/jobs/{job_id}", get(api_get_lora_job))
@@ -1221,6 +1243,374 @@ async fn api_cancel_lora_job(
     Ok(Json(serde_json::json!({
         "ok": cancelled,
         "job_id": job_id,
+    })))
+}
+
+fn sanitize_upload_ext(filename: Option<&str>) -> String {
+    let raw = filename
+        .and_then(|f| Path::new(f).extension().and_then(|e| e.to_str()))
+        .unwrap_or("bin");
+    let clean: String = raw
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if clean.is_empty() {
+        "bin".to_string()
+    } else {
+        clean
+    }
+}
+
+fn new_temp_media_path(data_dir: &Path, prefix: &str, filename: Option<&str>) -> Result<PathBuf, ApiError> {
+    let dir = data_dir.join("voices_custom").join("lora_sources");
+    fs::create_dir_all(&dir)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ext = sanitize_upload_ext(filename);
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    let tag = if safe_prefix.is_empty() { "media" } else { &safe_prefix };
+    Ok(dir.join(format!("{tag}_{}.{}", uuid::Uuid::new_v4().simple(), ext)))
+}
+
+async fn stream_body_to_file(
+    mut body: Body,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<u64, ApiError> {
+    if let Some(parent) = dst.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    let mut file = tokio::fs::File::create(dst)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut total: u64 = 0;
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(dst).await;
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("Error recibiendo archivo: {e}"),
+                ));
+            }
+        };
+        if let Some(chunk) = frame.data_ref() {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                drop(file);
+                let _ = tokio::fs::remove_file(dst).await;
+                return Err(ApiError(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "El archivo supera el límite de 1.5 GB.".into(),
+                ));
+            }
+            if let Err(e) = file.write_all(chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(dst).await;
+                return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+            }
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(file);
+
+    if total == 0 {
+        let _ = tokio::fs::remove_file(dst).await;
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "El archivo subido está vacío.".into(),
+        ));
+    }
+    Ok(total)
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadVoiceStreamQuery {
+    id: Option<String>,
+    name: String,
+    filename: Option<String>,
+    language: Option<String>,
+    instruct: Option<String>,
+    ref_text: Option<String>,
+    description: Option<String>,
+    #[serde(default)]
+    train_lora: bool,
+}
+
+async fn api_upload_voice_stream(
+    State(app): State<Arc<StudioApp>>,
+    Query(q): Query<UploadVoiceStreamQuery>,
+    body: Body,
+) -> Result<impl IntoResponse, ApiError> {
+    if q.name.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "El nombre de la voz es obligatorio.".into(),
+        ));
+    }
+    let base_slug = q
+        .id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&q.name);
+    let id = app.unique_voice_id(base_slug)?;
+
+    let temp_media = new_temp_media_path(&app.paths.data_dir, &id, q.filename.as_deref())?;
+    stream_body_to_file(body, &temp_media, MAX_STREAM_UPLOAD_BYTES).await?;
+
+    let custom_dir = app.paths.data_dir.join("voices_custom");
+    fs::create_dir_all(&custom_dir).map_err(|e| {
+        let _ = fs::remove_file(&temp_media);
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    })?;
+    let dst = custom_dir.join(format!("{id}.wav"));
+    let dst_for_task = dst.clone();
+    let media_for_task = temp_media.clone();
+    let language = q
+        .language
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "es".to_string());
+    let provided_ref_text = q
+        .ref_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let app_for_task = Arc::clone(&app);
+    let lang_for_task = language.clone();
+
+    let norm_res = tokio::task::spawn_blocking(move || {
+        let dur = FfmpegMaster::normalize_uploaded_voice_file(&media_for_task, &dst_for_task)?;
+        if let Some(manual) = provided_ref_text {
+            Ok::<_, DomainError>((dur, Some(manual), false))
+        } else if let Some(transcribed) =
+            app_for_task.auto_transcribe_wav_for_icl(&dst_for_task, &lang_for_task)
+        {
+            Ok((dur, Some(transcribed), true))
+        } else {
+            Ok((dur, None, false))
+        }
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let (duration_sec, final_ref_text, auto_transcribed) = match norm_res {
+        Ok(vals) => vals,
+        Err(err) => {
+            let _ = fs::remove_file(&temp_media);
+            let _ = fs::remove_file(&dst);
+            return Err(ApiError::from(err));
+        }
+    };
+
+    let record = VoiceProfileRecord {
+        id,
+        name: q.name.trim().to_string(),
+        source: "uploaded".to_string(),
+        ref_audio_path: dst.to_string_lossy().into_owned(),
+        ref_text: final_ref_text.clone(),
+        description: q.description.filter(|s| !s.trim().is_empty()),
+        instruct: q.instruct.filter(|s| !s.trim().is_empty()),
+        language,
+        seed: None,
+        created_at: Utc::now().to_rfc3339(),
+        styles: Default::default(),
+        reactions: Default::default(),
+        lora_adapter_path: None,
+    };
+    if let Err(err) = app.repo.upsert_voice(&record) {
+        let _ = fs::remove_file(&temp_media);
+        return Err(ApiError::from(err));
+    }
+
+    let mut lora_job = None;
+    let mut lora_error = None;
+    if q.train_lora {
+        match app.start_lora_training_job(&record.id, temp_media.clone()) {
+            Ok(job) => lora_job = Some(job),
+            Err(err) => {
+                let _ = fs::remove_file(&temp_media);
+                lora_error = Some(err.to_string());
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&temp_media);
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "voice": record,
+            "duration_sec": (duration_sec * 100.0).round() / 100.0,
+            "auto_transcribed": auto_transcribed,
+            "ref_text": final_ref_text,
+            "lora_job": lora_job,
+            "lora_error": lora_error,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct FilenameQuery {
+    filename: Option<String>,
+}
+
+async fn api_train_voice_lora_stream(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<FilenameQuery>,
+    body: Body,
+) -> Result<impl IntoResponse, ApiError> {
+    if app.repo.get_voice(&id)?.is_none() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("Voz '{id}' no encontrada"),
+        ));
+    }
+    let src_path = new_temp_media_path(&app.paths.data_dir, &id, q.filename.as_deref())?;
+    stream_body_to_file(body, &src_path, MAX_STREAM_UPLOAD_BYTES).await?;
+    match app.start_lora_training_job(&id, src_path.clone()) {
+        Ok(job) => Ok((StatusCode::ACCEPTED, Json(job))),
+        Err(err) => {
+            let _ = fs::remove_file(&src_path);
+            Err(ApiError::from(err))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadStyleStreamQuery {
+    filename: Option<String>,
+    ref_text: Option<String>,
+}
+
+async fn api_upsert_voice_style_stream(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath((id, raw_key)): AxumPath<(String, String)>,
+    Query(q): Query<UploadStyleStreamQuery>,
+    body: Body,
+) -> Result<impl IntoResponse, ApiError> {
+    let style_key = validate_style_key(&raw_key)?;
+    let voice = app
+        .repo
+        .get_voice(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Voz '{id}' no encontrada")))?;
+
+    let tmp_media = new_temp_media_path(&app.paths.data_dir, &format!("{id}_{style_key}"), q.filename.as_deref())?;
+    stream_body_to_file(body, &tmp_media, MAX_STREAM_UPLOAD_BYTES).await?;
+
+    let pack_dir = app.paths.data_dir.join("voices_custom").join("packs").join(&id);
+    if let Err(e) = fs::create_dir_all(&pack_dir) {
+        let _ = fs::remove_file(&tmp_media);
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    let dst = pack_dir.join(format!("style_{style_key}.wav"));
+    let dst_for_task = dst.clone();
+    let media_for_task = tmp_media.clone();
+    let provided_ref_text = q
+        .ref_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let app_for_task = Arc::clone(&app);
+    let lang_for_task = voice.language.clone();
+
+    let norm_res = tokio::task::spawn_blocking(move || {
+        let dur = FfmpegMaster::normalize_uploaded_voice_file(&media_for_task, &dst_for_task)?;
+        if let Some(manual) = provided_ref_text {
+            Ok::<_, DomainError>((dur, manual, false))
+        } else if let Some(transcribed) =
+            app_for_task.auto_transcribe_wav_for_icl(&dst_for_task, &lang_for_task)
+        {
+            Ok((dur, transcribed, true))
+        } else {
+            Ok((dur, String::new(), false))
+        }
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = fs::remove_file(&tmp_media);
+    let (duration_sec, final_ref_text, auto_transcribed) = norm_res?;
+
+    let clip = VoiceStyleClip {
+        wav_path: dst.to_string_lossy().into_owned(),
+        ref_text: final_ref_text.clone(),
+    };
+    app.repo.upsert_voice_style(&id, style_key, &clip)?;
+    let updated = app.repo.get_voice(&id)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "voice": updated,
+        "style_key": style_key,
+        "clip": clip,
+        "duration_sec": (duration_sec * 100.0).round() / 100.0,
+        "auto_transcribed": auto_transcribed,
+        "ref_text": final_ref_text,
+    })))
+}
+
+async fn api_upsert_voice_reaction_stream(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath((id, raw_key)): AxumPath<(String, String)>,
+    Query(q): Query<FilenameQuery>,
+    body: Body,
+) -> Result<impl IntoResponse, ApiError> {
+    let reaction_key = validate_reaction_key(&raw_key)?;
+    let _voice = app
+        .repo
+        .get_voice(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Voz '{id}' no encontrada")))?;
+
+    let tmp_media = new_temp_media_path(&app.paths.data_dir, &format!("{id}_{reaction_key}"), q.filename.as_deref())?;
+    stream_body_to_file(body, &tmp_media, MAX_STREAM_UPLOAD_BYTES).await?;
+
+    let pack_dir = app.paths.data_dir.join("voices_custom").join("packs").join(&id);
+    if let Err(e) = fs::create_dir_all(&pack_dir) {
+        let _ = fs::remove_file(&tmp_media);
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    let dst = pack_dir.join(format!("react_{reaction_key}.wav"));
+    let dst_for_task = dst.clone();
+    let media_for_task = tmp_media.clone();
+    let kind = reaction_key.to_string();
+
+    let norm_res = tokio::task::spawn_blocking(move || {
+        FfmpegMaster::normalize_reaction_to_target(&media_for_task, &dst_for_task, &kind)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = fs::remove_file(&tmp_media);
+    let duration_sec = norm_res?;
+
+    let wav_str = dst.to_string_lossy().into_owned();
+    app.repo.upsert_voice_reaction(&id, reaction_key, &wav_str)?;
+    let updated = app.repo.get_voice(&id)?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "voice": updated,
+        "reaction_key": reaction_key,
+        "wav_path": wav_str,
+        "duration_sec": (duration_sec * 100.0).round() / 100.0,
     })))
 }
 

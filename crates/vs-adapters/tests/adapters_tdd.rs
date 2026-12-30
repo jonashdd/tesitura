@@ -2835,3 +2835,72 @@ fn sqlite_migrates_legacy_voices_table_discovers_pack_lora_and_persists_set_voic
         Some(custom_lora.to_string_lossy().as_ref())
     );
 }
+
+#[test]
+fn ffmpeg_extracts_audio_from_mp4_video_and_rejects_silent_video() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mp4_av = tmp.path().join("voice_sample.mp4");
+    let status_av = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=2:r=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&mp4_av)
+        .status()
+        .expect("run ffmpeg to generate test mp4 with audio");
+    assert!(status_av.success(), "failed to generate test mp4 with audio");
+
+    let out_wav = tmp.path().join("extracted.wav");
+    let dur = FfmpegMaster::normalize_uploaded_voice_file(&mp4_av, &out_wav)
+        .expect("extract audio from mp4");
+    assert!(dur > 1.5 && dur < 2.5, "expected ~2s duration, got {dur}");
+    let wav = vs_domain::audio_prep::read_wav_mono_f32(&out_wav).expect("read extracted wav");
+    assert_eq!(wav.sample_rate, 48_000);
+    assert!(!wav.samples.is_empty());
+
+    // Video-only MP4 (no audio track) must return clear Validation error
+    let mp4_silent = tmp.path().join("silent.mp4");
+    let status_s = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=1:r=10",
+            "-c:v",
+            "mpeg4",
+            "-an",
+        ])
+        .arg(&mp4_silent)
+        .status()
+        .expect("run ffmpeg to generate silent mp4");
+    assert!(status_s.success());
+
+    let out_silent = tmp.path().join("silent.wav");
+    let err = FfmpegMaster::normalize_uploaded_voice_file(&mp4_silent, &out_silent)
+        .expect_err("silent video must fail cleanly");
+    assert!(
+        err.to_string().contains("pista de audio"),
+        "expected Spanish no-audio-track message, got: {err}"
+    );
+}

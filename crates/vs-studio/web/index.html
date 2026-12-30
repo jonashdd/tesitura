@@ -407,12 +407,12 @@
             <span id="voices-total-pill" class="soft-pill">0 voces</span>
           </div>
           <div class="topbar-right">
-            <button id="btn-voices-add-top" class="btn-black sm" type="button">+ Clonar voz (MP3/WAV)</button>
+            <button id="btn-voices-add-top" class="btn-black sm" type="button">+ Clonar voz (Audio / Video)</button>
           </div>
         </header>
         <div class="page-scroll">
           <div class="voices-onboard-strip">
-            <div><strong>Probalo con tu propia voz:</strong> subí un audio limpio de 10–20 segundos (o grabate con el micrófono) desde <em>+ Clonar voz</em>. Whisper lo transcribe solo en local.</div>
+            <div><strong>Probalo con tu propia voz:</strong> subí un audio o video (MP4, MOV, MKV, MP3, WAV...) o grabate con el micrófono desde <em>+ Clonar voz</em>. El audio se extrae y transcribe solo en local.</div>
           </div>
           <div id="lora-active-banner" class="lora-active-banner" hidden></div>
           <div id="voices-grid-slot" class="voices-grid"></div>
@@ -501,17 +501,17 @@
         </div>
 
         <label class="field-group">
-          <span>Muestra de voz (MP3, WAV, M4A, OGG, FLAC — máx. 90 MB · 8–20 s rápidos o 5+ min limpios para LoRA)</span>
+          <span>Muestra de voz (Audio o Video: MP3, WAV, MP4, MOV, MKV, WEBM... — hasta 1.5 GB · 8–20 s rápidos o 5+ min para LoRA)</span>
           <div id="dropzone-voice" class="upload-dropzone">
-            <input id="inp-up-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" />
+            <input id="inp-up-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,.aac,.opus,.mp4,.mov,.mkv,.avi,.m4v,.wmv,.flv,.3gp,.ts,audio/*,video/*" />
             <div id="dropzone-label" class="dropzone-text">
-              <strong>Elegí un archivo de audio</strong> o arrastralo acá.<br/>
-              <span>Se normaliza a 48 kHz mono para referencia inmediata. Con 5+ min limpios podés entrenar su LoRA abajo.</span>
+              <strong>Elegí un audio o video (MP4, MOV, MP3, WAV...)</strong> o arrastralo acá.<br/>
+              <span>Extrae y normaliza el audio automáticamente a 48 kHz mono (sin convertir aparte).</span>
             </div>
           </div>
           <label class="lora-upload-toggle">
             <input id="chk-up-train-lora" type="checkbox" />
-            <span>Entrenar LoRA de esta voz (audios de 5+ min limpios con emociones reales · ~2–4 min en GPU)</span>
+            <span>Entrenar LoRA de esta voz (audio o video de 5+ min con voz limpia y emociones reales · ~2–4 min en GPU)</span>
           </label>
           <div class="mic-recorder-bar">
             <button id="btn-upload-mic-record" class="btn-mic-toggle" type="button">
@@ -617,8 +617,8 @@
         <button class="btn-icon-plain" data-close-modal="modal-voice-pack" type="button" aria-label="Cerrar">&times;</button>
       </div>
       <div id="voice-pack-body" class="modal-body pack-modal-body"></div>
-      <input id="inp-pack-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" hidden />
-      <input id="inp-lora-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" hidden />
+      <input id="inp-pack-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,.aac,.opus,.mp4,.mov,.mkv,.avi,.m4v,.wmv,.flv,.3gp,.ts,audio/*,video/*" hidden />
+      <input id="inp-lora-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,.aac,.opus,.mp4,.mov,.mkv,.avi,.m4v,.wmv,.flv,.3gp,.ts,audio/*,video/*" hidden />
     </div>
   </div>
 

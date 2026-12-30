@@ -4037,5 +4037,125 @@ async fn qwen3_lora_fingerprint_propagation_and_api_endpoints() {
     assert!(sf_path.is_file(), "voices_packs safetensors MUST never be deleted");
 }
 
+#[tokio::test]
+async fn streaming_upload_accepts_mp4_video_for_voice_style_and_reaction() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let mp4_path = base.join("clip_voz.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=2:r=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&mp4_path)
+        .status()
+        .expect("ffmpeg must create mp4");
+    assert!(status.success());
+    let mp4_bytes = fs::read(&mp4_path).unwrap();
+
+    let paths = StudioPaths::from_root(base.to_path_buf());
+    let playbooks = PlaybookCatalog::load_from_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../director/playbooks"),
+    )
+    .unwrap();
+    let repo = Arc::new(
+        SqliteProjectRepository::open(
+            paths.studio_db_path.clone(),
+            paths.refs_dir.clone(),
+            paths.legacy_omnivoice_db_path.clone(),
+            paths.legacy_voices_dir.clone(),
+        )
+        .unwrap(),
+    );
+    let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| Ok((8188, 600, 7588)))));
+    let app = StudioApp::with_engines(
+        paths,
+        playbooks,
+        vram,
+        Arc::new(FakeSineTts::new()),
+        Arc::new(FakeSineTts::new()),
+        Arc::new(FfmpegMaster::new()),
+        repo,
+    )
+    .unwrap();
+    let router = build_router(app);
+
+    // 1. Streaming voice upload from MP4
+    let r_up = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/voices/upload-file?name=Voz%20Video&filename=clip_voz.mp4&language=es-MX&ref_text=Hola%20desde%20MP4")
+                .header("content-type", "video/mp4")
+                .body(Body::from(mp4_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_up.status(), StatusCode::CREATED);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r_up.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let vid = up_json["voice"]["id"].as_str().unwrap().to_string();
+    let ref_wav = up_json["voice"]["ref_audio_path"].as_str().unwrap();
+    assert!(Path::new(ref_wav).is_file());
+    assert!(up_json["duration_sec"].as_f64().unwrap() > 1.5);
+
+    // 2. Streaming style upload from MP4
+    let r_st = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/voices/{vid}/styles/whisper/upload-file?filename=susurro.mp4&ref_text=Susurro%20video"))
+                .header("content-type", "video/mp4")
+                .body(Body::from(mp4_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_st.status(), StatusCode::OK);
+    let st_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r_st.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(Path::new(st_json["clip"]["wav_path"].as_str().unwrap()).is_file());
+
+    // 3. Streaming reaction upload from MP4
+    let r_rx = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/voices/{vid}/reactions/sigh/upload-file?filename=suspiro.mp4"))
+                .header("content-type", "video/mp4")
+                .body(Body::from(mp4_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rx.status(), StatusCode::OK);
+    let rx_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(r_rx.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(Path::new(rx_json["wav_path"].as_str().unwrap()).is_file());
+}
+
 
 

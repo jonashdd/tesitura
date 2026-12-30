@@ -731,6 +731,73 @@ impl FfmpegMaster {
 
     /// Decodes any FFmpeg-supported uploaded audio (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`, `.webm`)
     /// into a clean `48 kHz mono pcm_s16le` WAV trimmed with `-50 dBFS` noise gate and `<= 30s` cap.
+    pub fn normalize_uploaded_voice_file(
+        input_path: &Path,
+        out_wav_path: &Path,
+    ) -> Result<f64, DomainError> {
+        let meta = fs::metadata(input_path).map_err(|e| {
+            DomainError::Validation(format!("No se pudo leer el archivo subido: {e}"))
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(DomainError::Validation(
+                "El archivo de audio o video subido está vacío.".into(),
+            ));
+        }
+
+        let tmp_48k = TempBuilder::new()
+            .prefix("vs_upload_48k_")
+            .suffix(".wav")
+            .tempfile()
+            .map_err(|e| DomainError::Io(format!("No se pudo crear WAV temporal: {e}")))?;
+
+        let args = vec![
+            "-y".into(),
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-i".into(),
+            input_path.to_string_lossy().into_owned(),
+            "-vn".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-map".into(),
+            "0:a:0".into(),
+            "-t".into(),
+            "90".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "1".into(),
+            "-c:a".into(),
+            "pcm_s16le".into(),
+            tmp_48k.path().to_string_lossy().into_owned(),
+        ];
+        if let Err(err) = run_cmd("ffmpeg", &args) {
+            let msg = err.to_string();
+            if msg.contains("matches no streams")
+                || msg.contains("does not contain any stream")
+                || msg.contains("Stream map")
+            {
+                return Err(DomainError::Validation(
+                    "El archivo no contiene pista de audio válida (verificá que el video tenga sonido).".into(),
+                ));
+            }
+            return Err(err);
+        }
+
+        let decoded = read_wav_mono_f32(tmp_48k.path())?;
+        if decoded.samples.is_empty() {
+            return Err(DomainError::Validation(
+                "El audio subido no contiene muestras válidas.".into(),
+            ));
+        }
+        let (trimmed, _was_capped) =
+            trim_reference_samples(&decoded.samples, decoded.sample_rate);
+        write_wav_s16le(out_wav_path, &trimmed, decoded.sample_rate)?;
+
+        Ok(trimmed.len() as f64 / decoded.sample_rate.max(1) as f64)
+    }
+
     pub fn normalize_uploaded_voice(
         input_bytes: &[u8],
         ext_hint: &str,
@@ -763,41 +830,7 @@ impl FfmpegMaster {
             .map_err(|e| DomainError::Io(format!("No se pudo crear archivo temporal: {e}")))?;
         fs::write(tmp_in.path(), input_bytes).map_err(|e| DomainError::Io(e.to_string()))?;
 
-        let tmp_48k = TempBuilder::new()
-            .prefix("vs_upload_48k_")
-            .suffix(".wav")
-            .tempfile()
-            .map_err(|e| DomainError::Io(format!("No se pudo crear WAV temporal: {e}")))?;
-
-        let args = vec![
-            "-y".into(),
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-i".into(),
-            tmp_in.path().to_string_lossy().into_owned(),
-            "-vn".into(),
-            "-ar".into(),
-            "48000".into(),
-            "-ac".into(),
-            "1".into(),
-            "-c:a".into(),
-            "pcm_s16le".into(),
-            tmp_48k.path().to_string_lossy().into_owned(),
-        ];
-        run_cmd("ffmpeg", &args)?;
-
-        let decoded = read_wav_mono_f32(tmp_48k.path())?;
-        if decoded.samples.is_empty() {
-            return Err(DomainError::Validation(
-                "El audio subido no contiene muestras válidas.".into(),
-            ));
-        }
-        let (trimmed, _was_capped) =
-            trim_reference_samples(&decoded.samples, decoded.sample_rate);
-        write_wav_s16le(out_wav_path, &trimmed, decoded.sample_rate)?;
-
-        Ok(trimmed.len() as f64 / decoded.sample_rate.max(1) as f64)
+        Self::normalize_uploaded_voice_file(tmp_in.path(), out_wav_path)
     }
 
     pub fn infer_reaction_kind(path: &Path) -> &'static str {
@@ -906,6 +939,12 @@ impl FfmpegMaster {
                     "-i".into(),
                     input_path.to_string_lossy().into_owned(),
                     "-vn".into(),
+                    "-sn".into(),
+                    "-dn".into(),
+                    "-map".into(),
+                    "0:a:0".into(),
+                    "-t".into(),
+                    "30".into(),
                     "-ar".into(),
                     "48000".into(),
                     "-ac".into(),
@@ -914,7 +953,18 @@ impl FfmpegMaster {
                     "pcm_s16le".into(),
                     tmp_dec.path().to_string_lossy().into_owned(),
                 ];
-                run_cmd("ffmpeg", &args)?;
+                if let Err(err) = run_cmd("ffmpeg", &args) {
+                    let msg = err.to_string();
+                    if msg.contains("matches no streams")
+                        || msg.contains("does not contain any stream")
+                        || msg.contains("Stream map")
+                    {
+                        return Err(DomainError::Validation(
+                            "El archivo no contiene pista de audio válida (verificá que el video tenga sonido).".into(),
+                        ));
+                    }
+                    return Err(err);
+                }
                 let wav = read_wav_mono_f32(tmp_dec.path())?;
                 if wav.samples.is_empty() {
                     return Err(DomainError::Validation(
