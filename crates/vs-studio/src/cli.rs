@@ -82,6 +82,13 @@ pub enum Commands {
         #[arg(long)]
         no_open: bool,
     },
+
+    /// Runs Tesitura as an MCP (Model Context Protocol) JSON-RPC 2.0 stdio server for AI agents
+    Mcp {
+        /// Port of a running Tesitura desktop/serve instance to proxy to (falls back to standalone if offline)
+        #[arg(long, default_value_t = 3950)]
+        port: u16,
+    },
 }
 
 fn open_in_browser(url: &str) {
@@ -119,6 +126,10 @@ pub async fn run_cli() -> Result<(), DomainError> {
 }
 
 async fn run_parsed_cli(cli: Cli) -> Result<(), DomainError> {
+    if let Some(Commands::Mcp { port }) = cli.command {
+        return crate::mcp::run_stdio_server(port).await;
+    }
+
     let app = StudioApp::bootstrap_default()?;
 
     let command = cli.command.unwrap_or(Commands::Serve {
@@ -127,6 +138,7 @@ async fn run_parsed_cli(cli: Cli) -> Result<(), DomainError> {
     });
 
     match command {
+        Commands::Mcp { .. } => unreachable!("handled before bootstrapping StudioApp"),
         Commands::Doctor => {
             let doc = app.doctor()?;
             println!("========================================================================");

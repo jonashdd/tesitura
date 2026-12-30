@@ -2,7 +2,12 @@
 
 #[cfg(windows)]
 fn attach_parent_console_if_cli() {
-    if std::env::args_os().len() <= 1 {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() <= 1 {
+        return;
+    }
+    // Preserve inherited stdin/stdout pipes verbatim for MCP JSON-RPC stdio mode.
+    if args.get(1).and_then(|s| s.to_str()) == Some("mcp") {
         return;
     }
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;

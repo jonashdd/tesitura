@@ -4157,5 +4157,187 @@ async fn streaming_upload_accepts_mp4_video_for_voice_style_and_reaction() {
     assert!(Path::new(rx_json["wav_path"].as_str().unwrap()).is_file());
 }
 
+#[tokio::test]
+async fn mcp_backend_protocol_tools_generate_audio_srt_and_guards() {
+    use std::fs;
+    use std::path::Path;
+    use vs_domain::audio_prep::write_wav_s16le;
+    use vs_studio::mcp::McpBackend;
+
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let pack_dir = base.join("data").join("voices_packs").join("narrador_david_mx");
+    fs::create_dir_all(&pack_dir).unwrap();
+    write_wav_s16le(&pack_dir.join("style_default.wav"), &vec![0.05f32; 24_000], 24_000).unwrap();
+    fs::write(pack_dir.join("style_default_ref.txt"), "Hola MCP.").unwrap();
+
+    let paths = StudioPaths::from_root(base.to_path_buf());
+    let playbooks = PlaybookCatalog::load_from_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../director/playbooks"),
+    )
+    .unwrap();
+    let repo = Arc::new(
+        SqliteProjectRepository::open(
+            paths.studio_db_path.clone(),
+            paths.refs_dir.clone(),
+            paths.legacy_omnivoice_db_path.clone(),
+            paths.legacy_voices_dir.clone(),
+        )
+        .unwrap(),
+    );
+    let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| Ok((8188, 600, 7588)))));
+    let app = StudioApp::with_engines(
+        paths,
+        playbooks,
+        vram,
+        Arc::new(FakeSineTts::new()),
+        Arc::new(FakeSineTts::new()),
+        Arc::new(FfmpegMaster::new()),
+        repo,
+    )
+    .unwrap();
+    let mcp = McpBackend::with_app(app);
+
+    // 1. initialize
+    let init = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .await
+        .expect("initialize response");
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["serverInfo"]["name"], "tesitura");
+
+    // 2. notification returns None
+    let notif = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await;
+    assert!(notif.is_none());
+
+    // 3. ping
+    let ping = mcp
+        .handle_rpc_value(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await
+        .unwrap();
+    assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+
+    // 4. tools/list has all 5 tools
+    let tools_resp = mcp
+        .handle_rpc_value(serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        tool_names,
+        vec![
+            "tesitura_status",
+            "tesitura_list_voices",
+            "tesitura_auto_tag",
+            "tesitura_generate_audio",
+            "tesitura_evict_vram"
+        ]
+    );
+
+    // 5. tesitura_list_voices
+    let voices_resp = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "tesitura_list_voices", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    let voices_txt = voices_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let voices_json: serde_json::Value = serde_json::from_str(voices_txt).unwrap();
+    assert_eq!(voices_json["count"], 1);
+    assert_eq!(voices_json["voices"][0]["id"], "narrador_david_mx");
+
+    // 6. tesitura_auto_tag
+    let tag_resp = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "tesitura_auto_tag",
+                "arguments": { "text": "Alguien respiraba al otro lado de la cabina vacía.", "niche": "terror" }
+            }
+        }))
+        .await
+        .unwrap();
+    let tag_json: serde_json::Value =
+        serde_json::from_str(tag_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(tag_json["tagged_text"].as_str().unwrap().contains('['));
+
+    // 7. tesitura_generate_audio writes WAV + SRT to requested output_path
+    let out_wav = base.join("mcp_out").join("demo.wav");
+    let gen_resp = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "tesitura_generate_audio",
+                "arguments": {
+                    "text": "[thoughtful] Hola desde el servidor MCP de Tesitura.",
+                    "voice_id": "narrador_david_mx",
+                    "format": "wav",
+                    "output_path": out_wav.to_string_lossy(),
+                    "write_srt": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(gen_resp["result"]["isError"], true, "got {gen_resp}");
+    assert!(out_wav.is_file(), "MCP output WAV must exist");
+    assert!(out_wav.with_extension("srt").is_file(), "MCP output SRT must exist");
+
+    // 8. Oversized text (> 8000 chars) rejected cleanly
+    let huge = "a".repeat(8001);
+    let err_resp = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "tesitura_generate_audio", "arguments": { "text": huge } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(err_resp["result"]["isError"], true);
+
+    // 9. tesitura_evict_vram
+    let ev_resp = mcp
+        .handle_rpc_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "tesitura_evict_vram", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert_ne!(ev_resp["result"]["isError"], true);
+
+    // 10. Unknown method -> -32601
+    let unk = mcp
+        .handle_rpc_value(serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "nope/method"}))
+        .await
+        .unwrap();
+    assert_eq!(unk["error"]["code"], -32601);
+}
+
 
 

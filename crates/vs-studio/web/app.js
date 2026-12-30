@@ -2,17 +2,17 @@
 // VoiceStudio Minimal Studio UI — Local Workstation (Qwen3-TTS 1.7B)
 // ============================================================================
 
-const SAMPLE_SANTA_ELENA = `[thoughtful] Hacer un pacto con el diablo para salir de pobre parece un cuento de viejos... [sighs] hasta que empieza a reclamar lo suyo.
+const LEGACY_SANTA_ELENA_PREFIX = "[thoughtful] Hacer un pacto con el diablo";
 
-En el valle de Santa Elena todos conocen la regla de la ceiba partida por el rayo: [whisper] si caminas de noche, jamás toques la ceniza de sus raíces.
+const SAMPLE_PRO_SHOWCASE = `[thoughtful] A las tres de la mañana nadie llama a una puerta con buenas noticias. [sighs] O al menos eso repetía Elena cada vez que cerraba el estudio de sonido.
 
-Mateo nunca creyó en leyendas. En lo que sí creía era en el hambre.
+[tense] Aquella madrugada, el medidor de audio se encendió solo con una señal totalmente imposible: alguien estaba respirando al otro lado de la cabina completamente vacía.
 
-Llevaba tres años contra una sequía que había partido su parcela como vidrio seco. Sus vacas eran puro hueso y el maíz moría antes de crecer.
+[whisper] «No apagues la grabación todavía. Escucha bien lo que dejaste abierto.»
 
-Del otro lado del alambre, don Germán ya había corrido los postes dos veces para robarle terreno. [chuckles] Cada tarde pasaba riéndose: «Qué bonito tu polvo, Mateo. Te lo compro por dos costales de sal... y todavía salgo perdiendo.»
+[chuckles] [sarcastic] «Qué brillante idea quedarme sola hasta tarde», dijo ella, forzando una risa seca mientras el pulso le subía al cuello.
 
-Esa noche, al ver a su esposa Lucía hervir agua con sal para engañar el estómago, Mateo agarró su sombrero y salió hacia el lindero.`;
+[dramatic] Pero al revisar la onda en pantalla, el miedo se volvió puro asombro. [pause 400ms] [awed] La grabación no estaba repitiendo su voz: estaba narrando, palabra por palabra, la historia que ella todavía no se atrevía a escribir.`;
 
 const MAX_UPLOAD_BYTES = 1500 * 1024 * 1024;
 const DRAFT_STORAGE_KEY = "vs_studio_draft_v1";
@@ -331,8 +331,8 @@ class VoiceStudioApp {
       confirmDeleteSpeechId: null,
       confirmDeleteVoiceId: null,
       pendingUploadFile: null,
-      lastCaretStart: SAMPLE_SANTA_ELENA.length,
-      lastCaretEnd: SAMPLE_SANTA_ELENA.length,
+      lastCaretStart: SAMPLE_PRO_SHOWCASE.length,
+      lastCaretEnd: SAMPLE_PRO_SHOWCASE.length,
       acOpen: false,
       acItems: [],
       acIndex: 0,
@@ -423,7 +423,12 @@ class VoiceStudioApp {
     const editor = document.getElementById("tts-editor");
     const saved = this.loadDraftFromStorage();
     if (saved) {
-      editor.value = typeof saved.text === "string" ? saved.text : SAMPLE_SANTA_ELENA;
+      const rawSaved = typeof saved.text === "string" ? saved.text : SAMPLE_PRO_SHOWCASE;
+      const trimmedSaved = rawSaved.trim();
+      const isLegacyDefault =
+        trimmedSaved.startsWith(LEGACY_SANTA_ELENA_PREFIX) &&
+        trimmedSaved.endsWith("salió hacia el lindero.");
+      editor.value = isLegacyDefault ? SAMPLE_PRO_SHOWCASE : rawSaved;
       if (typeof saved.voiceId === "string" && saved.voiceId.trim()) {
         this.state.selectedVoiceId = saved.voiceId.trim();
       }
@@ -459,7 +464,7 @@ class VoiceStudioApp {
         el.classList.toggle("active", el.dataset.autotagNiche === this.state.autoTagNiche);
       });
     } else {
-      editor.value = SAMPLE_SANTA_ELENA;
+      editor.value = SAMPLE_PRO_SHOWCASE;
     }
 
     this.state.lastCaretStart = editor.value.length;
@@ -1383,17 +1388,17 @@ class VoiceStudioApp {
           <div class="picker-row ${isSelected ? "active" : ""}" data-pick-voice="${escapeHtml(v.id)}">
             <div class="selector-card-left">
               <span class="voice-avatar ${avatarToneClass(v.id)}">${escapeHtml(initial)}</span>
-              <div>
+              <div class="picker-card-body">
                 <div class="selector-title-row">
                   <span class="selector-title">${escapeHtml(v.name)}</span>
                   <span class="pill-accent-badge">${escapeHtml(formatLanguageBadge(v.language))}</span>
                   ${packChip}
                   ${loraChip}
                 </div>
-                <div class="selector-sub">${escapeHtml(v.description || `${v.language} · ${formatSourceLabel(v.source)}`)}</div>
+                <div class="selector-sub" title="${escapeHtml(v.description || "")}">${escapeHtml(v.description || `${v.language} · ${formatSourceLabel(v.source)}`)}</div>
               </div>
             </div>
-            <div style="display:flex;gap:6px;align-items:center;">
+            <div class="picker-row-actions">
               <button type="button" class="btn-mini" data-action="preview-voice" data-url="${escapeHtml(previewUrl)}">${isPlaying ? "■" : "▶"}</button>
               ${isSelected ? `<span class="status-pill ok">Activa</span>` : `<span class="btn-mini">Elegir</span>`}
             </div>
@@ -2944,15 +2949,15 @@ class VoiceStudioApp {
     document.getElementById("btn-load-sample").addEventListener("click", () => {
       editor.focus();
       editor.select();
-      const ok = document.execCommand && document.execCommand("insertText", false, SAMPLE_SANTA_ELENA);
-      if (!ok) editor.value = SAMPLE_SANTA_ELENA;
+      const ok = document.execCommand && document.execCommand("insertText", false, SAMPLE_PRO_SHOWCASE);
+      if (!ok) editor.value = SAMPLE_PRO_SHOWCASE;
       this.state.autoTagPassIndex = 0;
       this.state.lastAutoTagBaseProse = null;
       this.saveEditorSelection();
       this.syncEditorVisuals();
       this.schedulePreviewParse();
       this.scheduleSaveDraft();
-      showToast("Ejemplo cargado: Pacto en Santa Elena", "info");
+      showToast("Ejemplo cargado: La cabina vacía (119 palabras · multi-emoción)", "info");
     });
 
     document.getElementById("btn-polish-script").addEventListener("click", () => {
