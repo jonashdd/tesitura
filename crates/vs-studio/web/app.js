@@ -353,6 +353,12 @@ class VoiceStudioApp {
       nextIndex: 1,
       waiting: false,
       jobStartMs: 0,
+      synthStartMs: 0,
+      lastDoneNew: 0,
+      lastSampleMs: 0,
+      emaSecPerNew: null,
+      estimatedEndMs: null,
+      lastDisplayedSec: null,
       readySegs: [],
       totalPhrases: 0,
       playedDurBefore: 0,
@@ -1106,20 +1112,44 @@ class VoiceStudioApp {
         contiguousDurSec += Number(byIdx.get(contiguous).duration_sec) || 0;
       }
 
-      // Compute remaining ETA solely in seconds (no technical batch jargon)
+      // Compute monotonic remaining ETA strictly from completed-batch throughput
+      // (excludes model/LoRA load time and ticks smoothly down between GPU batches).
+      const pp = this.progressPreview;
+      const now = Date.now();
+      const rawPhase = String(job.phase || "").toLowerCase();
+      const isWarmupPhase =
+        rawPhase.includes("descargando") ||
+        rawPhase.includes("cargando") ||
+        rawPhase.includes("preparando");
       const total = Number(job.total_phrases) || 0;
       const hits = Number(job.cache_hits) || 0;
       const doneNew = Number(job.synthesized_count) || 0;
       const remainingNew = Math.max(0, total - hits - doneNew);
-      const elapsedSec = this.progressPreview.jobStartMs
-        ? Math.max(0, (Date.now() - this.progressPreview.jobStartMs) / 1000)
-        : 0;
+
+      if (!isWarmupPhase && !pp.synthStartMs) {
+        pp.synthStartMs = now;
+        pp.lastSampleMs = now;
+      }
+      if (doneNew > pp.lastDoneNew) {
+        const deltaDone = doneNew - pp.lastDoneNew;
+        const sampleBase = pp.lastSampleMs || pp.synthStartMs || pp.jobStartMs || now;
+        const deltaSec = Math.max(0.25, (now - sampleBase) / 1000);
+        const batchRate = Math.min(20.0, Math.max(0.4, deltaSec / deltaDone));
+        pp.emaSecPerNew =
+          pp.emaSecPerNew === null ? batchRate : 0.55 * pp.emaSecPerNew + 0.45 * batchRate;
+        pp.lastDoneNew = doneNew;
+        pp.lastSampleMs = now;
+        pp.estimatedEndMs = now + (remainingNew * pp.emaSecPerNew + 2.0) * 1000;
+      }
+
       let remainingSec = null;
       if (remainingNew === 0) {
         remainingSec = 2;
-      } else if (doneNew >= 1 && elapsedSec > 1.0) {
-        const secPerNew = elapsedSec / doneNew;
-        remainingSec = Math.max(1, Math.round(remainingNew * secPerNew + 2));
+      } else if (pp.estimatedEndMs !== null) {
+        const rawRem = Math.max(0, Math.ceil((pp.estimatedEndMs - now) / 1000));
+        remainingSec =
+          pp.lastDisplayedSec !== null ? Math.min(rawRem, pp.lastDisplayedSec) : rawRem;
+        pp.lastDisplayedSec = remainingSec;
       }
 
       // Resume waiting auto-preview without recursion if the next phrase arrived
@@ -1155,12 +1185,14 @@ class VoiceStudioApp {
         }
       }
 
-      const rawPhase = String(job.phase || "").toLowerCase();
       let statusLabel;
-      if (rawPhase.includes("descargando")) {
+      if (rawPhase.includes("descargando") || rawPhase.includes("cargando")) {
         statusLabel = job.phase;
+      } else if (remainingNew === 0) {
+        statusLabel = "Masterizando audio… ~2 s";
       } else if (remainingSec !== null) {
-        statusLabel = `Generando… ~${remainingSec} s restantes`;
+        statusLabel =
+          remainingSec >= 1 ? `Generando… ~${remainingSec} s restantes` : "Generando… casi listo";
       } else {
         statusLabel = "Generando… calculando tiempo";
       }
@@ -2210,6 +2242,12 @@ class VoiceStudioApp {
       nextIndex: 1,
       waiting: false,
       jobStartMs: Date.now(),
+      synthStartMs: 0,
+      lastDoneNew: 0,
+      lastSampleMs: 0,
+      emaSecPerNew: null,
+      estimatedEndMs: null,
+      lastDisplayedSec: null,
       readySegs: [],
       totalPhrases: 0,
       pendingCompletion: null,
