@@ -598,6 +598,13 @@ impl TtsEnginePort for Qwen3Sidecar {
             "ref_audio".into(),
             serde_json::Value::String(prepared_ref.to_string_lossy().into_owned()),
         );
+        payload.insert(
+            "lora_adapter_path".into(),
+            match req.lora_adapter_path.as_deref() {
+                Some(p) => serde_json::Value::String(p.to_string_lossy().into_owned()),
+                None => serde_json::Value::Null,
+            },
+        );
         if let Some(sk) = req.style_key.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("style_key".into(), serde_json::Value::String(sk.to_string()));
         }
@@ -792,6 +799,13 @@ impl TtsEnginePort for Qwen3Sidecar {
             }
         }
         payload.insert("language".into(), serde_json::Value::String(lang.into()));
+        payload.insert(
+            "lora_adapter_path".into(),
+            match first.lora_adapter_path.as_deref() {
+                Some(p) => serde_json::Value::String(p.to_string_lossy().into_owned()),
+                None => serde_json::Value::Null,
+            },
+        );
         payload.insert("temperature".into(), serde_json::json!(temperature));
         payload.insert("top_p".into(), serde_json::json!(top_p));
         payload.insert(
@@ -964,6 +978,13 @@ impl TtsEnginePort for Qwen3Sidecar {
         );
         payload.insert("items".into(), serde_json::Value::Array(items_json));
         payload.insert("language".into(), serde_json::Value::String(lang.into()));
+        payload.insert(
+            "lora_adapter_path".into(),
+            match first.lora_adapter_path.as_deref() {
+                Some(p) => serde_json::Value::String(p.to_string_lossy().into_owned()),
+                None => serde_json::Value::Null,
+            },
+        );
         payload.insert("temperature".into(), serde_json::json!(temperature));
         payload.insert("top_p".into(), serde_json::json!(top_p));
         payload.insert(

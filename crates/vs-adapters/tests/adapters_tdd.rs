@@ -1075,6 +1075,7 @@ fn sqlite_repo_voice_crud_and_additive_speeches_migration() {
         created_at: String::new(),
         styles: Default::default(),
         reactions: Default::default(),
+        lora_adapter_path: None,
     })
     .unwrap();
 
@@ -2768,5 +2769,69 @@ fn sqlite_repo_bootstraps_and_syncs_both_multi_style_voice_packs() {
     assert_eq!(
         david_synced.styles.get("default").map(|c| c.ref_text.as_str()),
         Some(updated_ref)
+    );
+}
+
+#[test]
+fn sqlite_migrates_legacy_voices_table_discovers_pack_lora_and_persists_set_voice_lora() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("legacy_voices.db");
+    let fake_legacy_voices = tmp.path().join("data").join("voices");
+    let fake_packs = tmp.path().join("data").join("voices_packs");
+    let david_dir = fake_packs.join("narrador_david_mx");
+    let david_lora = david_dir.join("lora_adapter");
+    fs::create_dir_all(&fake_legacy_voices).unwrap();
+    fs::create_dir_all(&david_lora).unwrap();
+
+    // Seed an older schema WITHOUT `lora_adapter_path`
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE voices (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                source TEXT NOT NULL,
+                ref_audio_path TEXT NOT NULL,
+                ref_text TEXT,
+                description TEXT,
+                instruct TEXT,
+                language TEXT NOT NULL DEFAULT 'es',
+                seed INTEGER,
+                created_at TEXT NOT NULL
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    write_wav_s16le(&david_dir.join("style_default.wav"), &vec![0.1f32; 4800], 48_000).unwrap();
+    fs::write(david_dir.join("style_default_ref.txt"), "Ref David.").unwrap();
+    fs::write(david_lora.join("adapter_model.safetensors"), b"fake_safetensors_bytes").unwrap();
+
+    let repo = SqliteProjectRepository::open(
+        db_path,
+        tmp.path().join("refs"),
+        tmp.path().join("no_legacy.db"),
+        fake_legacy_voices,
+    )
+    .expect("open repo with legacy voices table");
+
+    repo.bootstrap_voices().expect("bootstrap voices");
+    let david = repo.get_voice("narrador_david_mx").unwrap().unwrap();
+    assert_eq!(
+        david.lora_adapter_path.as_deref(),
+        Some(david_lora.to_string_lossy().as_ref())
+    );
+
+    repo.set_voice_lora("narrador_david_mx", None).unwrap();
+    assert!(repo.get_voice("narrador_david_mx").unwrap().unwrap().lora_adapter_path.is_none());
+
+    let custom_lora = tmp.path().join("custom_lora");
+    repo.set_voice_lora("narrador_david_mx", Some(&custom_lora.to_string_lossy()))
+        .unwrap();
+    assert_eq!(
+        repo.get_voice("narrador_david_mx").unwrap().unwrap().lora_adapter_path.as_deref(),
+        Some(custom_lora.to_string_lossy().as_ref())
     );
 }

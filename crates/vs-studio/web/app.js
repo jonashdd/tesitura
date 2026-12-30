@@ -14,7 +14,7 @@ Del otro lado del alambre, don Germán ya había corrido los postes dos veces pa
 
 Esa noche, al ver a su esposa Lucía hervir agua con sal para engañar el estómago, Mateo agarró su sombrero y salió hacia el lindero.`;
 
-const MAX_UPLOAD_BYTES = 45 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 90 * 1024 * 1024;
 const DRAFT_STORAGE_KEY = "vs_studio_draft_v1";
 
 function formatRecClock(seconds) {
@@ -309,6 +309,8 @@ class VoiceStudioApp {
       packModalVoiceId: null,
       packUploadTarget: null,
       packBusySlot: null,
+      activeLoraJob: null,
+      loraPollTimer: null,
       micRecordingTarget: null,
       micElapsedSec: 0,
       uploadMicPreviewUrl: null,
@@ -327,9 +329,10 @@ class VoiceStudioApp {
     this.mainAudio = document.getElementById("main-audio-player");
     this.previewAudio = document.getElementById("preview-audio-player");
     this.progressAudio = new Audio();
-    const savedVol = Number(localStorage.getItem("vs_volume_v1"));
-    this.volumeLevel = Number.isFinite(savedVol) ? Math.max(0, Math.min(1, savedVol)) : 1.0;
-    this.lastNonZeroVolume = this.volumeLevel > 0 ? this.volumeLevel : 1.0;
+    const rawVol = localStorage.getItem("vs_volume_v2");
+    const savedVol = rawVol === null || rawVol === "" ? NaN : Number(rawVol);
+    this.volumeLevel = Number.isFinite(savedVol) ? Math.max(0, Math.min(1, savedVol)) : 0.6;
+    this.lastNonZeroVolume = this.volumeLevel > 0 ? this.volumeLevel : 0.6;
     this.applyVolume(this.volumeLevel);
     this.progressPreview = {
       active: false,
@@ -612,6 +615,13 @@ class VoiceStudioApp {
             Boolean(t.reaction_sound && voiceReactions[t.reaction_sound]);
           const hasRealIntimacy = sec.key === "intimacy" && hasRealWhisper;
           const hasLiveVoiceMatch = hasRealReaction || hasRealIntimacy;
+          const bucketLabels = {
+            default: { short: "base", full: "base (default)" },
+            dramatic: { short: "dram.", full: "dramático" },
+            amused: { short: "anim.", full: "animado / burlón (amused)" },
+            whisper: { short: "sus.", full: "susurro (whisper)" },
+          };
+          const bucketInfo = bucketLabels[t.style_bucket] || bucketLabels.default;
           const liveTitle = hasRealReaction
             ? ` · Clip real de ${voice?.name || "voz"} (${t.reaction_sound})`
             : hasRealIntimacy
@@ -620,12 +630,13 @@ class VoiceStudioApp {
           const aliasNote = (t.aliases || []).length
             ? ` (alias: ${t.aliases.slice(0, 3).join(", ")})`
             : "";
-          const fullTitle = `${t.description_es}${aliasNote}${liveTitle}`;
+          const fullTitle = `${t.description_es}${aliasNote} · Clip de estilo: ${bucketInfo.full}${liveTitle}`;
           return `
             <button type="button" class="palette-chip cat-${escapeHtml(sec.key)}" data-insert-tag="${escapeHtml(token)}" title="${escapeHtml(fullTitle)}">
               ${hasLiveVoiceMatch ? `<span class="voice-ready-dot" aria-hidden="true"></span>` : ""}
               <span class="palette-chip-tok">${escapeHtml(token)}</span>
               <span class="palette-chip-lbl">${escapeHtml(t.label_es)}</span>
+              <span class="palette-chip-bucket" aria-hidden="true">${escapeHtml(bucketInfo.short)}</span>
             </button>
           `;
         })
@@ -1291,6 +1302,9 @@ class VoiceStudioApp {
         const packBadge = packInfo.isMultiStyle
           ? `<div class="voice-pack-badge">Multi-Estilo · ${packInfo.styles} estilos · ${packInfo.reactions} reacciones</div>`
           : "";
+        const loraBadge = v.lora_adapter_path
+          ? `<span class="voice-lora-badge">LoRA activo</span>`
+          : "";
         return `
           <article class="voice-vault-card ${isSelected ? "active" : ""}">
             <div class="voice-vault-top">
@@ -1300,6 +1314,7 @@ class VoiceStudioApp {
                   <div class="selector-title-row">
                     <span class="selector-title">${escapeHtml(v.name)}</span>
                     <span class="pill-accent-badge">${escapeHtml(formatLanguageBadge(v.language))}</span>
+                    ${loraBadge}
                   </div>
                   <div class="selector-sub">${escapeHtml(v.id)} · ${escapeHtml(formatSourceLabel(v.source))}</div>
                 </div>
@@ -1348,6 +1363,9 @@ class VoiceStudioApp {
         const packChip = packInfo.isMultiStyle
           ? `<span class="style-chip-mini">Multi-Estilo · ${packInfo.styles}/${packInfo.reactions}</span>`
           : "";
+        const loraChip = v.lora_adapter_path
+          ? `<span class="voice-lora-badge">LoRA activo</span>`
+          : "";
         return `
           <div class="picker-row ${isSelected ? "active" : ""}" data-pick-voice="${escapeHtml(v.id)}">
             <div class="selector-card-left">
@@ -1357,6 +1375,7 @@ class VoiceStudioApp {
                   <span class="selector-title">${escapeHtml(v.name)}</span>
                   <span class="pill-accent-badge">${escapeHtml(formatLanguageBadge(v.language))}</span>
                   ${packChip}
+                  ${loraChip}
                 </div>
                 <div class="selector-sub">${escapeHtml(v.description || `${v.language} · ${formatSourceLabel(v.source)}`)}</div>
               </div>
@@ -1370,8 +1389,106 @@ class VoiceStudioApp {
       })
       .join("");
 
+    this.renderLoraActiveBanner();
     if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
       this.renderVoicePackModal();
+    }
+  }
+
+  renderLoraActiveBanner() {
+    const banner = document.getElementById("lora-active-banner");
+    if (!banner) return;
+    const job = this.state.activeLoraJob;
+    if (!job || !["queued", "running"].includes(job.status)) {
+      banner.hidden = true;
+      banner.innerHTML = "";
+      return;
+    }
+    banner.hidden = false;
+    banner.innerHTML = `
+      <div class="lora-banner-top">
+        <span><strong>Entrenando LoRA:</strong> ${escapeHtml(job.voice_name || job.voice_id)} · ${escapeHtml(job.phase || "Procesando...")}</span>
+        <div class="lora-banner-right">
+          <span class="lora-pct">${Math.round(job.percent || 0)}%</span>
+          <button type="button" class="btn-mini danger" data-action="cancel-lora-job" data-job-id="${escapeHtml(job.job_id)}">Cancelar</button>
+        </div>
+      </div>
+      <div class="lora-progress-track"><div class="lora-progress-fill" style="width:${Math.min(100, Math.max(2, Math.round(job.percent || 0)))}%"></div></div>
+    `;
+  }
+
+  startLoraPolling(job) {
+    if (!job || !job.job_id) return;
+    this.state.activeLoraJob = job;
+    if (this.state.loraPollTimer) {
+      clearTimeout(this.state.loraPollTimer);
+      this.state.loraPollTimer = null;
+    }
+    this.renderLoraActiveBanner();
+    if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
+      this.renderVoicePackModal();
+    }
+    const poll = async () => {
+      try {
+        const updated = await apiJson(`/api/lora/jobs/${encodeURIComponent(job.job_id)}`);
+        this.state.activeLoraJob = updated;
+        this.renderLoraActiveBanner();
+        if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
+          this.renderVoicePackModal();
+        }
+        if (updated.status === "completed") {
+          this.state.voices = await apiJson("/api/voices");
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderSelectedVoice();
+          this.renderVoicesView();
+          const mins = updated.audio_minutes ? ` · ${updated.audio_minutes} min` : "";
+          const clips = updated.clips_count ? `${updated.clips_count} clips${mins}` : "listo";
+          showToast(`LoRA de "${updated.voice_name}" listo (${clips})`, "ok");
+          return;
+        }
+        if (updated.status === "failed") {
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderVoicesView();
+          showToast(`Error entrenando LoRA: ${updated.error || updated.phase}`, "error");
+          return;
+        }
+        if (updated.status === "cancelled") {
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderVoicesView();
+          showToast("Entrenamiento LoRA cancelado", "info");
+          return;
+        }
+        this.state.loraPollTimer = setTimeout(poll, 2000);
+      } catch (err) {
+        this.state.loraPollTimer = setTimeout(poll, 3500);
+      }
+    };
+    this.state.loraPollTimer = setTimeout(poll, 1500);
+  }
+
+  async uploadVoiceLoraFile(voiceId, file) {
+    if (!voiceId || !file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showToast("El archivo supera el límite de 90 MB.", "error");
+      return;
+    }
+    try {
+      showToast("Subiendo audio para entrenar LoRA...", "info");
+      const audioBase64 = await fileToBase64(file);
+      const job = await apiJson(`/api/voices/${encodeURIComponent(voiceId)}/lora/train`, {
+        method: "POST",
+        body: JSON.stringify({
+          filename: file.name,
+          audio_base64: audioBase64,
+        }),
+      });
+      this.startLoraPolling(job);
+      showToast("Entrenamiento LoRA iniciado (~2–4 min en GPU)", "ok");
+    } catch (err) {
+      showToast(`Error iniciando LoRA: ${err.message}`, "error");
     }
   }
 
@@ -1461,7 +1578,48 @@ class VoiceStudioApp {
       `;
     }).join("");
 
+    const hasLora = Boolean(v.lora_adapter_path);
+    const activeJob = this.state.activeLoraJob;
+    const isTrainingThis =
+      activeJob &&
+      activeJob.voice_id === v.id &&
+      ["queued", "running"].includes(activeJob.status);
+    const otherTraining =
+      activeJob &&
+      activeJob.voice_id !== v.id &&
+      ["queued", "running"].includes(activeJob.status);
+
+    const loraSectionHtml = `
+      <section class="pack-section">
+        <div class="pack-section-head">
+          <span class="pack-section-title">Entrenamiento LoRA (Voz propia)</span>
+          <span class="status-pill ${hasLora ? "ok" : ""}">${hasLora ? "LoRA activo" : "Base puro"}</span>
+        </div>
+        <div class="lora-train-box">
+          <div class="pack-row-ref">Subí 5+ min de voz limpia con emociones reales (sin música). Entrena ~70 MB en GPU y mejora naturalidad sin perder timbre.</div>
+          ${
+            isTrainingThis
+              ? `<div class="lora-job-inline">
+                  <div class="lora-banner-top">
+                    <span>${escapeHtml(activeJob.phase || "Entrenando...")}</span>
+                    <div class="lora-banner-right">
+                      <span class="lora-pct">${Math.round(activeJob.percent || 0)}%</span>
+                      <button type="button" class="btn-mini danger" data-action="cancel-lora-job" data-job-id="${escapeHtml(activeJob.job_id)}">Cancelar</button>
+                    </div>
+                  </div>
+                  <div class="lora-progress-track"><div class="lora-progress-fill" style="width:${Math.min(100, Math.max(2, Math.round(activeJob.percent || 0)))}%"></div></div>
+                </div>`
+              : `<div class="pack-row-actions">
+                  <button type="button" class="btn-black sm" data-action="train-voice-lora" data-voice-id="${escapeHtml(v.id)}" ${otherTraining ? "disabled" : ""}>Entrenar LoRA (5+ min)</button>
+                  ${hasLora ? `<button type="button" class="btn-mini danger" data-action="delete-voice-lora" data-voice-id="${escapeHtml(v.id)}">Quitar LoRA</button>` : ""}
+                </div>`
+          }
+        </div>
+      </section>
+    `;
+
     body.innerHTML = `
+      ${loraSectionHtml}
       <section class="pack-section">
         <div class="pack-section-head">
           <span class="pack-section-title">Estilos de actuación</span>
@@ -1921,7 +2079,7 @@ class VoiceStudioApp {
     const muteBtn = document.getElementById("btn-mute-toggle");
     if (muteBtn) muteBtn.classList.toggle("muted", clamped === 0);
     try {
-      localStorage.setItem("vs_volume_v1", String(clamped));
+      localStorage.setItem("vs_volume_v2", String(clamped));
     } catch (_) {}
   }
 
@@ -2293,8 +2451,106 @@ class VoiceStudioApp {
     this.state.micRecordingTarget = null;
     this.state.micElapsedSec = 0;
     this.updateUploadMicUi();
+    this.renderLoraActiveBanner();
     if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
       this.renderVoicePackModal();
+    }
+  }
+
+  renderLoraActiveBanner() {
+    const banner = document.getElementById("lora-active-banner");
+    if (!banner) return;
+    const job = this.state.activeLoraJob;
+    if (!job || !["queued", "running"].includes(job.status)) {
+      banner.hidden = true;
+      banner.innerHTML = "";
+      return;
+    }
+    banner.hidden = false;
+    banner.innerHTML = `
+      <div class="lora-banner-top">
+        <span><strong>Entrenando LoRA:</strong> ${escapeHtml(job.voice_name || job.voice_id)} · ${escapeHtml(job.phase || "Procesando...")}</span>
+        <div class="lora-banner-right">
+          <span class="lora-pct">${Math.round(job.percent || 0)}%</span>
+          <button type="button" class="btn-mini danger" data-action="cancel-lora-job" data-job-id="${escapeHtml(job.job_id)}">Cancelar</button>
+        </div>
+      </div>
+      <div class="lora-progress-track"><div class="lora-progress-fill" style="width:${Math.min(100, Math.max(2, Math.round(job.percent || 0)))}%"></div></div>
+    `;
+  }
+
+  startLoraPolling(job) {
+    if (!job || !job.job_id) return;
+    this.state.activeLoraJob = job;
+    if (this.state.loraPollTimer) {
+      clearTimeout(this.state.loraPollTimer);
+      this.state.loraPollTimer = null;
+    }
+    this.renderLoraActiveBanner();
+    if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
+      this.renderVoicePackModal();
+    }
+    const poll = async () => {
+      try {
+        const updated = await apiJson(`/api/lora/jobs/${encodeURIComponent(job.job_id)}`);
+        this.state.activeLoraJob = updated;
+        this.renderLoraActiveBanner();
+        if (this.state.packModalVoiceId && !document.getElementById("modal-voice-pack").hidden) {
+          this.renderVoicePackModal();
+        }
+        if (updated.status === "completed") {
+          this.state.voices = await apiJson("/api/voices");
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderSelectedVoice();
+          this.renderVoicesView();
+          const mins = updated.audio_minutes ? ` · ${updated.audio_minutes} min` : "";
+          const clips = updated.clips_count ? `${updated.clips_count} clips${mins}` : "listo";
+          showToast(`LoRA de "${updated.voice_name}" listo (${clips})`, "ok");
+          return;
+        }
+        if (updated.status === "failed") {
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderVoicesView();
+          showToast(`Error entrenando LoRA: ${updated.error || updated.phase}`, "error");
+          return;
+        }
+        if (updated.status === "cancelled") {
+          this.state.activeLoraJob = null;
+          this.renderLoraActiveBanner();
+          this.renderVoicesView();
+          showToast("Entrenamiento LoRA cancelado", "info");
+          return;
+        }
+        this.state.loraPollTimer = setTimeout(poll, 2000);
+      } catch (err) {
+        this.state.loraPollTimer = setTimeout(poll, 3500);
+      }
+    };
+    this.state.loraPollTimer = setTimeout(poll, 1500);
+  }
+
+  async uploadVoiceLoraFile(voiceId, file) {
+    if (!voiceId || !file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showToast("El archivo supera el límite de 90 MB.", "error");
+      return;
+    }
+    try {
+      showToast("Subiendo audio para entrenar LoRA...", "info");
+      const audioBase64 = await fileToBase64(file);
+      const job = await apiJson(`/api/voices/${encodeURIComponent(voiceId)}/lora/train`, {
+        method: "POST",
+        body: JSON.stringify({
+          filename: file.name,
+          audio_base64: audioBase64,
+        }),
+      });
+      this.startLoraPolling(job);
+      showToast("Entrenamiento LoRA iniciado (~2–4 min en GPU)", "ok");
+    } catch (err) {
+      showToast(`Error iniciando LoRA: ${err.message}`, "error");
     }
   }
 
@@ -2442,7 +2698,7 @@ class VoiceStudioApp {
   async uploadVoicePackFile(target, file) {
     if (!file || !target) return;
     if (file.size > MAX_UPLOAD_BYTES) {
-      showToast("El archivo supera el límite de 45 MB.", "error");
+      showToast("El archivo supera el límite de 90 MB.", "error");
       return;
     }
     this.state.packBusySlot = `${target.kind}:${target.key}`;
@@ -2565,7 +2821,7 @@ class VoiceStudioApp {
       this.state.pendingUploadFile = null;
       document.getElementById("inp-up-file").value = "";
       showToast(
-        `El archivo pesa ${(file.size / (1024 * 1024)).toFixed(1)} MB y supera el límite de 45 MB. Usá un clip limpio de 8–20 segundos.`,
+        `El archivo pesa ${(file.size / (1024 * 1024)).toFixed(1)} MB y supera el límite de 90 MB.`,
         "error"
       );
       return;
@@ -2899,7 +3155,7 @@ class VoiceStudioApp {
     const muteBtn = document.getElementById("btn-mute-toggle");
     if (muteBtn) {
       muteBtn.addEventListener("click", () => {
-        this.applyVolume(this.volumeLevel > 0 ? 0 : this.lastNonZeroVolume || 1.0);
+        this.applyVolume(this.volumeLevel > 0 ? 0 : this.lastNonZeroVolume || 0.6);
       });
     }
 
@@ -2980,6 +3236,7 @@ class VoiceStudioApp {
       const language = document.getElementById("inp-up-lang").value;
       const instruct = document.getElementById("inp-up-instruct").value.trim() || null;
       const refText = document.getElementById("inp-up-reftext").value.trim() || null;
+      const trainLora = Boolean(document.getElementById("chk-up-train-lora")?.checked);
 
       if (!name) {
         showToast("Ingresá un nombre para la voz.", "error");
@@ -2990,7 +3247,7 @@ class VoiceStudioApp {
         return;
       }
       if (file.size > MAX_UPLOAD_BYTES) {
-        showToast("El archivo supera el límite de 45 MB.", "error");
+        showToast("El archivo supera el límite de 90 MB.", "error");
         return;
       }
 
@@ -3008,6 +3265,7 @@ class VoiceStudioApp {
             language,
             instruct,
             ref_text: refText,
+            train_lora: trainLora,
           }),
         });
         document.getElementById("modal-upload-voice").hidden = true;
@@ -3020,7 +3278,7 @@ class VoiceStudioApp {
           previewEl.hidden = true;
         }
         document.getElementById("dropzone-label").innerHTML =
-          `<strong>Elegí un archivo de audio</strong> o arrastralo acá.<br/><span>Se normaliza automáticamente a 48 kHz mono y recorta silencios (-50 dBFS, máx. 30 s).</span>`;
+          `<strong>Elegí un archivo de audio</strong> o arrastralo acá.<br/><span>Se normaliza a 48 kHz mono para referencia inmediata. Con 5+ min limpios podés entrenar su LoRA abajo.</span>`;
 
         this.state.voices = await apiJson("/api/voices");
         this.state.selectedVoiceId = res.voice.id;
@@ -3030,6 +3288,12 @@ class VoiceStudioApp {
           ? " · Whisper transcribió la referencia (ICL activo)"
           : "";
         showToast(`Voz "${res.voice.name}" clonada (${res.duration_sec}s listos${iclNote})`, "ok");
+        if (res.lora_job) {
+          this.startLoraPolling(res.lora_job);
+          showToast("Entrenamiento LoRA iniciado (~2–4 min en GPU)", "info");
+        } else if (res.lora_error) {
+          showToast(`Voz creada, pero no inició LoRA: ${res.lora_error}`, "error");
+        }
       } catch (err) {
         showToast(`Error subiendo voz: ${err.message}`, "error");
       } finally {
@@ -3046,6 +3310,16 @@ class VoiceStudioApp {
       packFileInput.value = "";
       await this.uploadVoicePackFile(target, file);
     });
+
+    const loraFileInput = document.getElementById("inp-lora-file");
+    if (loraFileInput) {
+      loraFileInput.addEventListener("change", async (e) => {
+        const file = e.target.files?.[0];
+        const voiceId = this.state.loraUploadVoiceId;
+        loraFileInput.value = "";
+        await this.uploadVoiceLoraFile(voiceId, file);
+      });
+    }
 
     // Submit Edit Voice (PATCH /api/voices/{id})
     document.getElementById("form-edit-voice").addEventListener("submit", async (e) => {
@@ -3309,6 +3583,31 @@ class VoiceStudioApp {
           key: btn.dataset.reactionKey,
         };
         document.getElementById("inp-pack-file").click();
+      } else if (action === "train-voice-lora") {
+        this.state.loraUploadVoiceId = btn.dataset.voiceId;
+        const inp = document.getElementById("inp-lora-file");
+        if (inp) inp.click();
+      } else if (action === "delete-voice-lora") {
+        try {
+          await apiJson(`/api/voices/${encodeURIComponent(btn.dataset.voiceId)}/lora`, {
+            method: "DELETE",
+          });
+          this.state.voices = await apiJson("/api/voices");
+          this.renderSelectedVoice();
+          this.renderVoicesView();
+          this.renderVoicePackModal();
+          showToast("LoRA quitado (voz vuelve a Base puro)", "info");
+        } catch (err) {
+          showToast(`Error quitando LoRA: ${err.message}`, "error");
+        }
+      } else if (action === "cancel-lora-job") {
+        try {
+          await apiJson(`/api/lora/jobs/${encodeURIComponent(btn.dataset.jobId)}/cancel`, {
+            method: "POST",
+          });
+        } catch (err) {
+          showToast(`Error cancelando LoRA: ${err.message}`, "error");
+        }
       } else if (action === "delete-pack-reaction") {
         try {
           await apiJson(

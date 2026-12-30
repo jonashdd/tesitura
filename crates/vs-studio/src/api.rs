@@ -7,7 +7,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -116,8 +116,13 @@ pub fn build_router(app: Arc<StudioApp>) -> Router {
             "/api/voices/{id}/reactions/{reaction_key}/preview",
             get(api_voice_reaction_preview),
         )
+        .route("/api/voices/{id}/lora/train", post(api_train_voice_lora))
+        .route("/api/voices/{id}/lora", delete(api_delete_voice_lora))
+        .route("/api/lora/jobs", get(api_list_lora_jobs))
+        .route("/api/lora/jobs/{job_id}", get(api_get_lora_job))
+        .route("/api/lora/jobs/{job_id}/cancel", post(api_cancel_lora_job))
         .route("/api/audio/{*path}", get(api_stream_audio))
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(app)
 }
@@ -498,6 +503,8 @@ struct UploadVoiceReq {
     instruct: Option<String>,
     ref_text: Option<String>,
     description: Option<String>,
+    #[serde(default)]
+    train_lora: bool,
 }
 
 async fn api_upload_voice(
@@ -553,6 +560,13 @@ async fn api_upload_voice(
     let app_for_task = Arc::clone(&app);
     let lang_for_task = language.clone();
 
+    let raw_bytes_for_lora = if req.train_lora {
+        Some(raw_bytes.clone())
+    } else {
+        None
+    };
+    let ext_for_lora = ext_hint.clone();
+
     let (duration_sec, final_ref_text, auto_transcribed) = tokio::task::spawn_blocking(move || {
         let dur = FfmpegMaster::normalize_uploaded_voice(&raw_bytes, &ext_hint, &dst_for_task)?;
         if let Some(manual) = provided_ref_text {
@@ -581,8 +595,24 @@ async fn api_upload_voice(
         created_at: Utc::now().to_rfc3339(),
         styles: Default::default(),
         reactions: Default::default(),
+        lora_adapter_path: None,
     };
     app.repo.upsert_voice(&record)?;
+
+    let mut lora_job = None;
+    let mut lora_error = None;
+    if let Some(lora_bytes) = raw_bytes_for_lora {
+        match save_temp_lora_source(&app.paths.data_dir, &record.id, &ext_for_lora, &lora_bytes) {
+            Ok(src_path) => match app.start_lora_training_job(&record.id, src_path.clone()) {
+                Ok(job) => lora_job = Some(job),
+                Err(err) => {
+                    let _ = fs::remove_file(&src_path);
+                    lora_error = Some(err.to_string());
+                }
+            },
+            Err(err) => lora_error = Some(err.to_string()),
+        }
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -591,6 +621,8 @@ async fn api_upload_voice(
             "duration_sec": (duration_sec * 100.0).round() / 100.0,
             "auto_transcribed": auto_transcribed,
             "ref_text": final_ref_text,
+            "lora_job": lora_job,
+            "lora_error": lora_error,
         })),
     ))
 }
@@ -717,6 +749,7 @@ async fn api_create_voice(
         created_at: Utc::now().to_rfc3339(),
         styles: Default::default(),
         reactions: Default::default(),
+        lora_adapter_path: None,
     };
     app.repo.upsert_voice(&record)?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -1078,6 +1111,117 @@ async fn api_voice_reaction_preview(
     serve_file_with_range(&headers, "audio/wav", Path::new(wav_path))
         .await
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "WAV de reacción no encontrado".into()))
+}
+
+fn save_temp_lora_source(
+    data_dir: &Path,
+    voice_id: &str,
+    ext_hint: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, DomainError> {
+    let dir = data_dir.join("voices_custom").join("lora_sources");
+    fs::create_dir_all(&dir).map_err(|e| DomainError::Io(e.to_string()))?;
+    let safe_ext: String = ext_hint
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let ext = if safe_ext.is_empty() { "wav" } else { &safe_ext };
+    let safe_id: String = voice_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let path = dir.join(format!(
+        "{safe_id}_{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        ext
+    ));
+    fs::write(&path, bytes).map_err(|e| DomainError::Io(e.to_string()))?;
+    Ok(path)
+}
+
+#[derive(Debug, Deserialize)]
+struct TrainVoiceLoraReq {
+    filename: Option<String>,
+    audio_base64: String,
+}
+
+async fn api_train_voice_lora(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<TrainVoiceLoraReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if app.repo.get_voice(&id)?.is_none() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("Voz '{id}' no encontrada"),
+        ));
+    }
+    if req.audio_base64.trim().is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "El archivo de audio en base64 es obligatorio.".into(),
+        ));
+    }
+    let raw_bytes = BASE64_STD.decode(req.audio_base64.trim()).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("Base64 de audio inválido: {e}"),
+        )
+    })?;
+    let ext_hint = req
+        .filename
+        .as_deref()
+        .and_then(|f| Path::new(f).extension().and_then(|e| e.to_str()))
+        .unwrap_or("wav");
+    let src_path = save_temp_lora_source(&app.paths.data_dir, &id, ext_hint, &raw_bytes)?;
+    match app.start_lora_training_job(&id, src_path.clone()) {
+        Ok(job) => Ok((StatusCode::ACCEPTED, Json(job))),
+        Err(err) => {
+            let _ = fs::remove_file(&src_path);
+            Err(ApiError::from(err))
+        }
+    }
+}
+
+async fn api_delete_voice_lora(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let updated = app
+        .remove_voice_lora(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Voz '{id}' no encontrada")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "voice": updated,
+    })))
+}
+
+async fn api_list_lora_jobs(State(app): State<Arc<StudioApp>>) -> impl IntoResponse {
+    Json(app.list_active_lora_jobs())
+}
+
+async fn api_get_lora_job(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    app.get_lora_job(&job_id)
+        .map(Json)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("Job LoRA '{job_id}' no encontrado")))
+}
+
+async fn api_cancel_lora_job(
+    State(app): State<Arc<StudioApp>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let cancelled = app.cancel_lora_job(&job_id)?;
+    Ok(Json(serde_json::json!({
+        "ok": cancelled,
+        "job_id": job_id,
+    })))
 }
 
 fn sanitize_relative_subpath(raw: &str) -> Result<PathBuf, ApiError> {

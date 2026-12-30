@@ -36,7 +36,7 @@ _PROMPT_CACHE_MAX = 12
 _SPEAKER_EMB_CACHE_MAX = 12
 _DEFAULT_ANCHOR_WEIGHT = 0.85
 _STYLE_ANCHOR_WEIGHTS = {
-    "amused": 0.72,
+    "amused": 0.25,
     "whisper": 0.30,
 }
 
@@ -56,6 +56,10 @@ _MULTI_DIGIT_RE = re.compile(r"\d{2,}")
 _DEFAULT_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 
 _MODEL = None
+_BASE_SNAPSHOT_DIR: str | None = None
+_ACTIVE_LORA_KEY: tuple[str, int, int] | None = None
+_ACTIVE_LORA_MODIFIED: list[str] = []
+_ACTIVE_LORA_FALLBACK_DELTAS: dict[str, object] = {}
 _PROMPT_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _SPEAKER_EMB_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _CP_GRAPH_CACHE: dict[tuple[int, int, bool], object] = {}
@@ -562,12 +566,221 @@ def _ensure_model_downloaded(stdout) -> str:
     )
 
 
+def _resolve_lora_files(lora_path: str | None) -> tuple[str, str | None] | None:
+    if not lora_path or not isinstance(lora_path, str):
+        return None
+    raw = lora_path.strip()
+    if not raw:
+        return None
+    if os.path.isdir(raw):
+        sf_path = os.path.join(raw, "adapter_model.safetensors")
+        cfg_path = os.path.join(raw, "adapter_config.json")
+    else:
+        sf_path = raw
+        cfg_path = os.path.join(os.path.dirname(raw), "adapter_config.json")
+    if not os.path.isfile(sf_path):
+        print(
+            f"[qwen3_worker] WARNING: LoRA adapter not found: {raw}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return os.path.abspath(sf_path), (os.path.abspath(cfg_path) if os.path.isfile(cfg_path) else None)
+
+
+def _strip_lora_prefix(raw_key: str) -> tuple[str, str] | None:
+    kind: str | None = None
+    stem = ""
+    for suffix, k in (
+        (".lora_A.default.weight", "A"),
+        (".lora_B.default.weight", "B"),
+        (".lora_A.weight", "A"),
+        (".lora_B.weight", "B"),
+    ):
+        if raw_key.endswith(suffix):
+            stem = raw_key[: -len(suffix)]
+            kind = k
+            break
+    if kind is None or not stem:
+        return None
+    for prefix in ("base_model.model.", "talker."):
+        while stem.startswith(prefix):
+            stem = stem[len(prefix) :]
+    if not stem:
+        return None
+    return stem, kind
+
+
+def _resolve_submodule(root, dotted_path: str):
+    cur = root
+    for part in dotted_path.split("."):
+        if not part:
+            return None
+        if part.isdigit():
+            try:
+                cur = cur[int(part)]
+            except (TypeError, IndexError, KeyError):
+                return None
+        else:
+            cur = getattr(cur, part, None)
+            if cur is None:
+                return None
+    return cur
+
+
+def _restore_base_talker_weights(model) -> None:
+    global _ACTIVE_LORA_KEY
+    if _ACTIVE_LORA_KEY is None:
+        return
+
+    talker = getattr(getattr(model, "model", None), "talker", None)
+    if talker is not None and _ACTIVE_LORA_MODIFIED:
+        import torch
+
+        base_sf = (
+            os.path.join(_BASE_SNAPSHOT_DIR, "model.safetensors")
+            if _BASE_SNAPSHOT_DIR
+            else None
+        )
+        if base_sf and os.path.isfile(base_sf):
+            from safetensors import safe_open
+
+            sample_mod = _resolve_submodule(talker, _ACTIVE_LORA_MODIFIED[0])
+            target_dev = (
+                str(sample_mod.weight.device)
+                if sample_mod is not None and hasattr(sample_mod, "weight")
+                else "cpu"
+            )
+            with safe_open(base_sf, framework="pt", device=target_dev) as f:
+                base_keys = set(f.keys())
+                for sub in _ACTIVE_LORA_MODIFIED:
+                    mod = _resolve_submodule(talker, sub)
+                    if mod is None or not hasattr(mod, "weight"):
+                        continue
+                    tkey = f"talker.{sub}.weight"
+                    if tkey not in base_keys:
+                        tkey = f"{sub}.weight"
+                    if tkey in base_keys:
+                        tensor = f.get_tensor(tkey)
+                        mod.weight.data.copy_(
+                            tensor.to(dtype=mod.weight.dtype, device=mod.weight.device)
+                        )
+        elif _ACTIVE_LORA_FALLBACK_DELTAS:
+            for sub, delta in _ACTIVE_LORA_FALLBACK_DELTAS.items():
+                mod = _resolve_submodule(talker, sub)
+                if mod is None or not hasattr(mod, "weight"):
+                    continue
+                mod.weight.data.copy_(
+                    (mod.weight.data.float() - delta.to(mod.weight.device)).to(
+                        mod.weight.dtype
+                    )
+                )
+
+    _ACTIVE_LORA_KEY = None
+    _ACTIVE_LORA_MODIFIED.clear()
+    _ACTIVE_LORA_FALLBACK_DELTAS.clear()
+
+
+def _ensure_lora_adapter(model, lora_adapter_path: str | None) -> str | None:
+    global _ACTIVE_LORA_KEY
+
+    resolved = _resolve_lora_files(lora_adapter_path)
+    target_key: tuple[str, int, int] | None = None
+    if resolved is not None:
+        sf_path, cfg_path = resolved
+        st = os.stat(sf_path)
+        target_key = (sf_path, st.st_mtime_ns, st.st_size)
+    else:
+        sf_path, cfg_path = "", None
+
+    if target_key == _ACTIVE_LORA_KEY:
+        return sf_path if target_key is not None else None
+
+    _restore_base_talker_weights(model)
+    if target_key is None:
+        return None
+
+    talker = getattr(getattr(model, "model", None), "talker", None)
+    if talker is None:
+        print(
+            "[qwen3_worker] WARNING: model has no talker submodule; skipping LoRA merge",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+
+    r = 16
+    lora_alpha = 32.0
+    if cfg_path and os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as cf:
+                cfg = json.load(cf)
+            if isinstance(cfg, dict):
+                r = int(cfg.get("r", r) or r)
+                lora_alpha = float(cfg.get("lora_alpha", lora_alpha))
+        except Exception as exc:
+            print(
+                f"[qwen3_worker] WARNING: could not parse {cfg_path}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+    scale = float(lora_alpha) / float(max(r, 1))
+
+    import torch
+    from safetensors import safe_open
+
+    base_sf = (
+        os.path.join(_BASE_SNAPSHOT_DIR, "model.safetensors")
+        if _BASE_SNAPSHOT_DIR
+        else None
+    )
+    use_fallback = not (base_sf and os.path.isfile(base_sf))
+
+    pairs: dict[str, dict[str, object]] = {}
+    with safe_open(sf_path, framework="pt", device="cpu") as f:
+        for k in f.keys():
+            parsed = _strip_lora_prefix(k)
+            if parsed is None:
+                continue
+            sub, kind = parsed
+            pairs.setdefault(sub, {})[kind] = f.get_tensor(k)
+
+    modified: list[str] = []
+    with torch.no_grad():
+        for sub, ab in pairs.items():
+            if "A" not in ab or "B" not in ab:
+                continue
+            mod = _resolve_submodule(talker, sub)
+            if mod is None or not hasattr(mod, "weight"):
+                continue
+            dev = mod.weight.device
+            A = ab["A"].to(device=dev, dtype=torch.float32)
+            B = ab["B"].to(device=dev, dtype=torch.float32)
+            delta = (B @ A) * scale
+            mod.weight.data.copy_((mod.weight.data.float() + delta).to(mod.weight.dtype))
+            modified.append(sub)
+            if use_fallback:
+                _ACTIVE_LORA_FALLBACK_DELTAS[sub] = delta.detach().cpu()
+            del A, B, delta
+
+    _ACTIVE_LORA_MODIFIED.clear()
+    _ACTIVE_LORA_MODIFIED.extend(modified)
+    _ACTIVE_LORA_KEY = target_key
+    print(
+        f"[qwen3_worker] Loaded LoRA adapter ({sf_path}) layers={len(modified)} scale={scale:.4f}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return sf_path
+
+
 def _load_model(stdout):
-    global _MODEL
+    global _MODEL, _BASE_SNAPSHOT_DIR
     if _MODEL is not None:
         return _MODEL
 
     snapshot_dir = _ensure_model_downloaded(stdout)
+    _BASE_SNAPSHOT_DIR = snapshot_dir
 
     _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 0})
     with _heartbeating(stdout, "loading_model"):
@@ -1532,6 +1745,7 @@ def _handle_synthesize(msg: dict, stdout) -> None:
         raise ValueError("synthesize: missing or empty 'text'")
 
     model = _load_model(stdout)
+    _ensure_lora_adapter(model, msg.get("lora_adapter_path"))
     lang = map_language(msg.get("language"))
     ref_audio = msg.get("ref_audio") or ""
     ref_text = (msg.get("ref_text") or "").strip()
@@ -1617,6 +1831,7 @@ def _handle_synthesize_batch(msg: dict, stdout) -> None:
             item_top_ps.append(top_p)
 
     model = _load_model(stdout)
+    _ensure_lora_adapter(model, msg.get("lora_adapter_path"))
     wavs, fs, hits = _run_heterogeneous_clone_generation(
         model,
         batch_items,
@@ -1680,6 +1895,7 @@ def _handle_synthesize_continuous(msg: dict, stdout) -> None:
         )
 
     model = _load_model(stdout)
+    _ensure_lora_adapter(model, msg.get("lora_adapter_path"))
     results, fs, hits, rolling_hits = _run_continuous_clone_generation(
         model,
         continuous_items,
@@ -1716,11 +1932,15 @@ def _handle_synthesize_continuous(msg: dict, stdout) -> None:
 
 
 def _cleanup_vram() -> None:
-    global _MODEL
+    global _MODEL, _BASE_SNAPSHOT_DIR, _ACTIVE_LORA_KEY
     _CP_GRAPH_CACHE.clear()
     _CP_GRAPH_FAILED_KEYS.clear()
     _PROMPT_CACHE.clear()
     _SPEAKER_EMB_CACHE.clear()
+    _ACTIVE_LORA_KEY = None
+    _ACTIVE_LORA_MODIFIED.clear()
+    _ACTIVE_LORA_FALLBACK_DELTAS.clear()
+    _BASE_SNAPSHOT_DIR = None
     _MODEL = None
     try:
         torch = sys.modules.get("torch")
@@ -1747,6 +1967,7 @@ def main() -> int:
             "sample_rate": QWEN3_SAMPLE_RATE,
             "supports_batch": True,
             "supports_continuous": True,
+            "supports_lora": True,
             "cuda_graph": True,
         },
     )
@@ -1780,6 +2001,8 @@ def main() -> int:
                         "cuda_graph_entries": len(_CP_GRAPH_CACHE),
                         "supports_batch": True,
                         "supports_continuous": True,
+                        "supports_lora": True,
+                        "active_lora": _ACTIVE_LORA_KEY[0] if _ACTIVE_LORA_KEY else None,
                     },
                 )
             elif op == "synthesize":

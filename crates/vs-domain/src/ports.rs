@@ -43,6 +43,8 @@ pub struct SynthRequest {
     #[serde(default)]
     pub style_key: Option<String>,
     #[serde(default)]
+    pub lora_adapter_path: Option<PathBuf>,
+    #[serde(default)]
     pub allow_rolling: bool,
     pub description: Option<String>,
     pub language: String,
@@ -64,6 +66,7 @@ impl Default for SynthRequest {
             ref_text: None,
             anchor_ref_audio: None,
             style_key: None,
+            lora_adapter_path: None,
             allow_rolling: false,
             description: None,
             language: "es".to_string(),
@@ -286,6 +289,8 @@ pub struct VoiceProfileRecord {
     pub styles: HashMap<String, VoiceStyleClip>,
     #[serde(default)]
     pub reactions: HashMap<String, String>,
+    #[serde(default)]
+    pub lora_adapter_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -367,6 +372,7 @@ pub trait ProjectRepositoryPort: Send + Sync {
         wav_path: &str,
     ) -> Result<(), DomainError>;
     fn delete_voice_reaction(&self, voice_id: &str, reaction_key: &str) -> Result<(), DomainError>;
+    fn set_voice_lora(&self, voice_id: &str, lora_path: Option<&str>) -> Result<(), DomainError>;
 
     fn save_speech(&self, speech: &SpeechRecord) -> Result<SpeechRecord, DomainError>;
     fn update_speech(&self, speech: &SpeechRecord) -> Result<SpeechRecord, DomainError>;

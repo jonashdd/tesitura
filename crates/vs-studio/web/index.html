@@ -206,7 +206,7 @@
                           <path class="vol-wave" d="M14.4 4.2a7 7 0 0 1 0 9.6"/>
                         </svg>
                       </button>
-                      <input id="sld-volume" class="volume-slider" type="range" min="0" max="100" value="100" aria-label="Volumen" />
+                      <input id="sld-volume" class="volume-slider" type="range" min="0" max="100" value="60" aria-label="Volumen" />
                     </div>
                     <button id="btn-toggle-breakdown" class="btn-subtle sm" type="button">Desglose</button>
                     <div class="split-btn-wrap dl-split">
@@ -414,6 +414,7 @@
           <div class="voices-onboard-strip">
             <div><strong>Probalo con tu propia voz:</strong> subí un audio limpio de 10–20 segundos (o grabate con el micrófono) desde <em>+ Clonar voz</em>. Whisper lo transcribe solo en local.</div>
           </div>
+          <div id="lora-active-banner" class="lora-active-banner" hidden></div>
           <div id="voices-grid-slot" class="voices-grid"></div>
         </div>
       </section>
@@ -461,6 +462,7 @@
           <span>Pulir puntuación al etiquetar</span>
         </label>
       </div>
+      <p class="autotag-engine-note">Qwen3-TTS Base agrupa las 28 etiquetas en 4 clips reales: base, dramático, animado y susurro.</p>
       <input id="inp-tag-search" class="autotag-search" type="search" autocomplete="off" placeholder="Buscar etiqueta o alias (ej. susurro, risa, pausa)..." />
     </div>
     <div id="autotag-palette-slot" class="autotag-palette-body">
@@ -499,14 +501,18 @@
         </div>
 
         <label class="field-group">
-          <span>Muestra de voz (MP3, WAV, M4A, OGG, FLAC — máx. 45 MB · 8–20 s limpios)</span>
+          <span>Muestra de voz (MP3, WAV, M4A, OGG, FLAC — máx. 90 MB · 8–20 s rápidos o 5+ min limpios para LoRA)</span>
           <div id="dropzone-voice" class="upload-dropzone">
             <input id="inp-up-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" />
             <div id="dropzone-label" class="dropzone-text">
               <strong>Elegí un archivo de audio</strong> o arrastralo acá.<br/>
-              <span>Se normaliza automáticamente a 48 kHz mono y recorta silencios (-50 dBFS, máx. 30 s).</span>
+              <span>Se normaliza a 48 kHz mono para referencia inmediata. Con 5+ min limpios podés entrenar su LoRA abajo.</span>
             </div>
           </div>
+          <label class="lora-upload-toggle">
+            <input id="chk-up-train-lora" type="checkbox" />
+            <span>Entrenar LoRA de esta voz (audios de 5+ min limpios con emociones reales · ~2–4 min en GPU)</span>
+          </label>
           <div class="mic-recorder-bar">
             <button id="btn-upload-mic-record" class="btn-mic-toggle" type="button">
               <span class="rec-dot" aria-hidden="true"></span>
@@ -612,6 +618,7 @@
       </div>
       <div id="voice-pack-body" class="modal-body pack-modal-body"></div>
       <input id="inp-pack-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" hidden />
+      <input id="inp-lora-file" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.webm,audio/*" hidden />
     </div>
   </div>
 

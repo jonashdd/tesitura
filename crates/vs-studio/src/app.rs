@@ -1,9 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -180,6 +188,24 @@ pub struct GenerationJob {
     pub audio_url: Option<String>,
     pub captions_url: Option<String>,
     pub report: Option<MasterReport>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoraTrainingJob {
+    pub job_id: String,
+    pub voice_id: String,
+    pub voice_name: String,
+    pub status: JobStatus,
+    pub stage: String,
+    pub phase: String,
+    pub percent: u8,
+    pub clips_count: Option<usize>,
+    pub audio_minutes: Option<f32>,
+    pub current_epoch: Option<usize>,
+    pub total_epochs: Option<usize>,
+    pub adapter_path: Option<String>,
     pub error: Option<String>,
     pub created_at: String,
 }
@@ -362,6 +388,9 @@ pub struct StudioApp {
     pub repo: Arc<dyn ProjectRepositoryPort>,
     pub jobs: Arc<Mutex<HashMap<String, GenerationJob>>>,
     job_cancellers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub lora_jobs: Arc<Mutex<HashMap<String, LoraTrainingJob>>>,
+    lora_cancellers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    lora_training_active: Arc<AtomicBool>,
     last_tts_activity: Arc<Mutex<Option<Instant>>>,
     active_tts_ops: Arc<AtomicUsize>,
     tts_lock: Arc<Mutex<()>>,
@@ -502,10 +531,122 @@ pub fn compute_phrase_cache_key_with_context(
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Canonical speaker-identity anchor blend weight per Qwen3-TTS style bucket.
+/// Kept in lockstep with `_STYLE_ANCHOR_WEIGHTS` in `workers/qwen3_tts_worker.py`
+/// and baked into `ref_cache_sig` so tuning a weight invalidates stale cached WAVs.
+pub fn qwen3_anchor_weight(style_key: &str) -> f32 {
+    match style_key.trim().to_ascii_lowercase().as_str() {
+        "amused" => 0.25,
+        "whisper" => 0.30,
+        _ => 0.85,
+    }
+}
+
+/// Builds the reference/style signature fed into `compute_phrase_cache_key`.
+/// Includes the active `anchor_weight` (in millis) whenever a canonical anchor clip is active.
+pub fn format_qwen3_ref_cache_sig(
+    ref_sha: &str,
+    style_key: &str,
+    ref_text: &str,
+    anchor_sha: &str,
+) -> String {
+    if anchor_sha.is_empty() {
+        format!("{ref_sha}|{style_key}|{ref_text}|")
+    } else {
+        let w_millis = (qwen3_anchor_weight(style_key) * 1000.0).round() as u32;
+        format!("{ref_sha}|{style_key}|{ref_text}|{anchor_sha}@{w_millis}")
+    }
+}
+
+/// Resolves an existing LoRA adapter path (`adapter_model.safetensors` inside a dir or direct file).
+pub fn resolve_voice_lora_path(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_dir() && p.join("adapter_model.safetensors").is_file() {
+        Some(p)
+    } else if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Fast content fingerprint for a LoRA adapter directory/file (<1 ms, zero full-file RAM load).
+/// Hashes `adapter_config.json` + safetensors size + first/middle/last 64 KB blocks.
+pub fn qwen3_lora_cache_fingerprint(lora_path: Option<&Path>) -> String {
+    let Some(raw) = lora_path else {
+        return String::new();
+    };
+    let (sf_path, cfg_path) = if raw.is_dir() {
+        (
+            raw.join("adapter_model.safetensors"),
+            raw.join("adapter_config.json"),
+        )
+    } else {
+        let cfg = raw
+            .parent()
+            .map(|p| p.join("adapter_config.json"))
+            .unwrap_or_else(|| PathBuf::from("adapter_config.json"));
+        (raw.to_path_buf(), cfg)
+    };
+    if !sf_path.is_file() {
+        return String::new();
+    }
+    let Ok(mut file) = fs::File::open(&sf_path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    let mut h = Sha256::new();
+    h.update(b"lora_fp_v1\0");
+    h.update(len.to_le_bytes());
+    if cfg_path.is_file() {
+        if let Ok(cfg_bytes) = fs::read(&cfg_path) {
+            h.update(&cfg_bytes);
+        }
+    }
+    h.update(b"\0");
+    const CHUNK: usize = 64 * 1024;
+    let mut buf = vec![0u8; CHUNK];
+    let offsets = [0u64, len / 2, len.saturating_sub(CHUNK as u64)];
+    for off in offsets {
+        if file.seek(SeekFrom::Start(off)).is_ok() {
+            if let Ok(n) = file.read(&mut buf) {
+                if n > 0 {
+                    h.update(&buf[..n]);
+                }
+            }
+        }
+    }
+    let digest = h.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Extends `format_qwen3_ref_cache_sig` with the active LoRA adapter fingerprint when non-empty.
+pub fn format_qwen3_ref_cache_sig_with_lora(
+    ref_sha: &str,
+    style_key: &str,
+    ref_text: &str,
+    anchor_sha: &str,
+    lora_fp: &str,
+) -> String {
+    let base = format_qwen3_ref_cache_sig(ref_sha, style_key, ref_text, anchor_sha);
+    if lora_fp.is_empty() {
+        base
+    } else {
+        format!("{base}|lora:{lora_fp}")
+    }
+}
+
 /// Resolves the canonical speaker-identity anchor clip for Qwen3-TTS styled phrases.
 /// Returns `Some(canonical_default_ref)` for expressive non-default styles when a distinct
-/// `default` clip exists (`whisper` uses a gentle 0.30 blend inside the worker so it stays
-/// hushed without drifting into an exaggerated ASMR hiss).
+/// `default` clip exists (`whisper` uses 0.30 and `amused` uses 0.25 in the worker so
+/// expressive takes keep their acting spread without drifting into another speaker).
 pub fn resolve_qwen3_anchor_ref(
     style_key: &str,
     ref_audio: Option<&Path>,
@@ -733,6 +874,9 @@ impl StudioApp {
             repo,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             job_cancellers: Arc::new(Mutex::new(HashMap::new())),
+            lora_jobs: Arc::new(Mutex::new(HashMap::new())),
+            lora_cancellers: Arc::new(Mutex::new(HashMap::new())),
+            lora_training_active: Arc::new(AtomicBool::new(false)),
             last_tts_activity: Arc::new(Mutex::new(None)),
             active_tts_ops: Arc::new(AtomicUsize::new(0)),
             tts_lock: Arc::new(Mutex::new(())),
@@ -773,6 +917,9 @@ impl StudioApp {
             repo,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             job_cancellers: Arc::new(Mutex::new(HashMap::new())),
+            lora_jobs: Arc::new(Mutex::new(HashMap::new())),
+            lora_cancellers: Arc::new(Mutex::new(HashMap::new())),
+            lora_training_active: Arc::new(AtomicBool::new(false)),
             last_tts_activity: Arc::new(Mutex::new(None)),
             active_tts_ops: Arc::new(AtomicUsize::new(0)),
             tts_lock: Arc::new(Mutex::new(())),
@@ -870,6 +1017,15 @@ impl StudioApp {
                 let _ = fs::remove_dir_all(&pack_canon);
             }
         }
+        let custom_lora_dir = custom_dir.join("loras").join(id);
+        if let (Ok(custom_canon), Ok(lora_canon)) = (
+            fs::canonicalize(&custom_dir),
+            fs::canonicalize(&custom_lora_dir),
+        ) {
+            if lora_canon.starts_with(&custom_canon) && lora_canon.is_dir() {
+                let _ = fs::remove_dir_all(&lora_canon);
+            }
+        }
         Ok(Some(deleted))
     }
 
@@ -915,6 +1071,7 @@ impl StudioApp {
             ref_text: None,
             anchor_ref_audio: None,
             style_key: None,
+            lora_adapter_path: None,
             allow_rolling: false,
             description: Some(full_prompt.clone()),
             language: accent_id.to_string(),
@@ -976,6 +1133,7 @@ impl StudioApp {
             created_at: Utc::now().to_rfc3339(),
             styles: HashMap::new(),
             reactions: HashMap::new(),
+            lora_adapter_path: None,
         };
         self.repo.upsert_voice(&record)?;
 
@@ -1248,6 +1406,7 @@ impl StudioApp {
                     ref_text: call.effective_voice.ref_text.clone(),
                     anchor_ref_audio: None,
                     style_key: None,
+                    lora_adapter_path: None,
                     allow_rolling: false,
                     description: voice_desc,
                     language: call.effective_voice.language.clone(),
@@ -1505,6 +1664,11 @@ impl StudioApp {
         self: &Arc<Self>,
         input: GenerateSpeechInput,
     ) -> Result<GenerationJob, DomainError> {
+        if self.lora_training_active.load(Ordering::SeqCst) {
+            return Err(DomainError::Validation(
+                "Hay un entrenamiento LoRA en curso. Esperá a que termine o cancelalo antes de generar audio.".into(),
+            ));
+        }
         let pb = self.resolve_playbook_for_text(&input.text, input.niche.as_deref())?;
         let voice_id = self
             .pick_default_voice_for_niche(&pb.id, input.voice_id.as_deref())?
@@ -1676,6 +1840,12 @@ impl StudioApp {
             .styles
             .get("whisper")
             .is_some_and(|c| !c.wav_path.trim().is_empty());
+        let voice_lora_path = if engine == EngineId::Qwen3Tts {
+            resolve_voice_lora_path(voice.lora_adapter_path.as_deref())
+        } else {
+            None
+        };
+        let voice_lora_fp = qwen3_lora_cache_fingerprint(voice_lora_path.as_deref());
 
         struct ResolvedPhraseClip {
             style_key: String,
@@ -1757,10 +1927,12 @@ impl StudioApp {
                 .as_deref()
                 .map(&mut resolve_sha)
                 .unwrap_or_default();
-            let ref_cache_sig = format!(
-                "{ref_sha}|{}|{}|{anchor_sha}",
-                style_key,
-                ref_text.as_deref().unwrap_or("")
+            let ref_cache_sig = format_qwen3_ref_cache_sig_with_lora(
+                &ref_sha,
+                &style_key,
+                ref_text.as_deref().unwrap_or(""),
+                &anchor_sha,
+                &voice_lora_fp,
             );
 
             // Smart intimate_eq: when using a real human whisper style clip, let the natural cloned
@@ -2034,6 +2206,7 @@ impl StudioApp {
                                 ref_text: clip.ref_text.clone(),
                                 anchor_ref_audio: clip.anchor_ref_audio.clone(),
                                 style_key: Some(clip.style_key.clone()),
+                                lora_adapter_path: voice_lora_path.clone(),
                                 allow_rolling: false,
                                 description: None,
                                 language: voice.language.clone(),
@@ -2190,6 +2363,7 @@ impl StudioApp {
                             ref_text: clip.ref_text.clone(),
                             anchor_ref_audio: None,
                             style_key: None,
+                            lora_adapter_path: None,
                             allow_rolling: false,
                             description: voice.description.clone(),
                             language: voice.language.clone(),
@@ -2411,6 +2585,11 @@ impl StudioApp {
         phrase_index: usize,
         input: RerollPhraseInput,
     ) -> Result<SpeechDetailResult, DomainError> {
+        if self.lora_training_active.load(Ordering::SeqCst) {
+            return Err(DomainError::Validation(
+                "Hay un entrenamiento LoRA en curso. Esperá a que termine o cancelalo antes de re-tomar una frase.".into(),
+            ));
+        }
         let speech = self.repo.get_speech(speech_id)?.ok_or_else(|| {
             DomainError::Validation(format!("Discurso '{speech_id}' no encontrado."))
         })?;
@@ -2591,6 +2770,12 @@ impl StudioApp {
         } else {
             None
         };
+        let voice_lora_path = if engine == EngineId::Qwen3Tts {
+            resolve_voice_lora_path(voice.lora_adapter_path.as_deref())
+        } else {
+            None
+        };
+        let voice_lora_fp = qwen3_lora_cache_fingerprint(voice_lora_path.as_deref());
 
         let phrase_cache_dir = self.paths.projects_dir.join("phrase_cache");
         fs::create_dir_all(&phrase_cache_dir).map_err(|e| DomainError::Io(e.to_string()))?;
@@ -2630,6 +2815,7 @@ impl StudioApp {
                     ref_text: target_ref_text.clone(),
                     anchor_ref_audio: target_anchor_ref_audio.clone(),
                     style_key: Some(target_style_key.clone()),
+                    lora_adapter_path: voice_lora_path.clone(),
                     allow_rolling: false,
                     description: None,
                     language: voice.language.clone(),
@@ -2660,6 +2846,7 @@ impl StudioApp {
                     ref_text: target_ref_text.clone(),
                     anchor_ref_audio: None,
                     style_key: None,
+                    lora_adapter_path: None,
                     allow_rolling: false,
                     description: voice.description.clone(),
                     language: voice.language.clone(),
@@ -2695,9 +2882,12 @@ impl StudioApp {
             .as_deref()
             .and_then(file_sha256_hex)
             .unwrap_or_default();
-        let ref_cache_sig = format!(
-            "{ref_sha}|{target_style_key}|{}|{anchor_sha}",
-            target_ref_text.as_deref().unwrap_or("")
+        let ref_cache_sig = format_qwen3_ref_cache_sig_with_lora(
+            &ref_sha,
+            &target_style_key,
+            target_ref_text.as_deref().unwrap_or(""),
+            &anchor_sha,
+            &voice_lora_fp,
         );
         let (inst_for_key, param_a, param_b) = match engine {
             EngineId::Qwen3Tts => {
@@ -2850,5 +3040,392 @@ impl StudioApp {
             }
         }
         Ok(deleted)
+    }
+
+    fn update_lora_job<F: FnOnce(&mut LoraTrainingJob)>(&self, job_id: &str, f: F) {
+        if let Ok(mut guard) = self.lora_jobs.lock() {
+            if let Some(job) = guard.get_mut(job_id) {
+                f(job);
+            }
+        }
+    }
+
+    pub fn get_lora_job(&self, job_id: &str) -> Option<LoraTrainingJob> {
+        self.lora_jobs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(job_id).cloned())
+    }
+
+    pub fn list_active_lora_jobs(&self) -> Vec<LoraTrainingJob> {
+        let mut jobs: Vec<LoraTrainingJob> = self
+            .lora_jobs
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        jobs
+    }
+
+    pub fn cancel_lora_job(&self, job_id: &str) -> Result<bool, DomainError> {
+        let flag = self
+            .lora_cancellers
+            .lock()
+            .map_err(|_| DomainError::Adapter("Mutex de canceladores LoRA envenenado".into()))?
+            .get(job_id)
+            .cloned();
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::SeqCst);
+            self.update_lora_job(job_id, |j| {
+                if matches!(j.status, JobStatus::Queued | JobStatus::Running) {
+                    j.phase = "Cancelando entrenamiento...".to_string();
+                }
+            });
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn remove_voice_lora(&self, voice_id: &str) -> Result<Option<VoiceProfileRecord>, DomainError> {
+        let voice = match self.repo.get_voice(voice_id)? {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        if let Some(raw_lora) = voice.lora_adapter_path.as_deref() {
+            let custom_dir = self.paths.data_dir.join("voices_custom");
+            let target = Path::new(raw_lora);
+            if let (Ok(custom_canon), Ok(target_canon)) =
+                (fs::canonicalize(&custom_dir), fs::canonicalize(target))
+            {
+                if target_canon.starts_with(&custom_canon) {
+                    if target_canon.is_dir() {
+                        let _ = fs::remove_dir_all(&target_canon);
+                    } else if target_canon.is_file() {
+                        let _ = fs::remove_file(&target_canon);
+                    }
+                }
+            }
+        }
+        self.repo.set_voice_lora(voice_id, None)?;
+        self.repo.get_voice(voice_id)
+    }
+
+    pub fn start_lora_training_job(
+        self: &Arc<Self>,
+        voice_id: &str,
+        source_audio_path: PathBuf,
+    ) -> Result<LoraTrainingJob, DomainError> {
+        let voice = self.repo.get_voice(voice_id)?.ok_or_else(|| {
+            DomainError::Validation(format!("Voz '{voice_id}' no encontrada en la bóveda."))
+        })?;
+        if !source_audio_path.is_file() {
+            return Err(DomainError::Validation(
+                "No se encontró el archivo de audio para entrenar LoRA.".into(),
+            ));
+        }
+        if !self.paths.qwen3_python.is_file() {
+            return Err(DomainError::Validation(format!(
+                "No existe el Python de Qwen3-TTS: {}",
+                self.paths.qwen3_python.display()
+            )));
+        }
+        if !self.paths.qwen3_lora_trainer_script.is_file() {
+            return Err(DomainError::Validation(format!(
+                "No existe el script de entrenamiento LoRA: {}",
+                self.paths.qwen3_lora_trainer_script.display()
+            )));
+        }
+        if self.active_tts_ops.load(Ordering::SeqCst) > 0 {
+            return Err(DomainError::Validation(
+                "Esperá a que termine la generación de audio actual antes de entrenar un LoRA.".into(),
+            ));
+        }
+        if self
+            .lora_training_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(DomainError::Validation(
+                "Ya hay un entrenamiento LoRA en curso.".into(),
+            ));
+        }
+
+        let job_id = Uuid::new_v4().to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let job = LoraTrainingJob {
+            job_id: job_id.clone(),
+            voice_id: voice.id.clone(),
+            voice_name: voice.name.clone(),
+            status: JobStatus::Queued,
+            stage: "queued".to_string(),
+            phase: "Liberando GPU para entrenar LoRA...".to_string(),
+            percent: 2,
+            clips_count: None,
+            audio_minutes: None,
+            current_epoch: None,
+            total_epochs: None,
+            adapter_path: None,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        if let Ok(mut guard) = self.lora_jobs.lock() {
+            guard.insert(job_id.clone(), job.clone());
+        }
+        if let Ok(mut cguard) = self.lora_cancellers.lock() {
+            cguard.insert(job_id.clone(), Arc::clone(&cancel_flag));
+        }
+
+        let app_clone = Arc::clone(self);
+        let job_id_clone = job_id.clone();
+        let out_dir = self
+            .paths
+            .data_dir
+            .join("voices_custom")
+            .join("loras")
+            .join(&voice.id);
+        let whisper_dir = self.paths.preferred_faster_whisper_for_icl();
+
+        tokio::task::spawn_blocking(move || {
+            struct LoraRunGuard {
+                active_flag: Arc<AtomicBool>,
+                source_path: PathBuf,
+            }
+            impl Drop for LoraRunGuard {
+                fn drop(&mut self) {
+                    self.active_flag.store(false, Ordering::SeqCst);
+                    let _ = fs::remove_file(&self.source_path);
+                }
+            }
+            let _run_guard = LoraRunGuard {
+                active_flag: Arc::clone(&app_clone.lora_training_active),
+                source_path: source_audio_path.clone(),
+            };
+
+            let run_res: Result<(), DomainError> = (|| {
+                let _serial_guard = app_clone
+                    .tts_lock
+                    .lock()
+                    .map_err(|_| DomainError::Adapter("Mutex TTS envenenado".into()))?;
+                let _ = app_clone.vram.evict_all();
+
+                app_clone.update_lora_job(&job_id_clone, |j| {
+                    j.status = JobStatus::Running;
+                    j.stage = "preparing".to_string();
+                    j.phase = "Iniciando entrenador LoRA...".to_string();
+                    j.percent = 4;
+                });
+
+                let mut cmd = Command::new(&app_clone.paths.qwen3_python);
+                cmd.arg(&app_clone.paths.qwen3_lora_trainer_script)
+                    .arg("--audio")
+                    .arg(&source_audio_path)
+                    .arg("--ref-audio")
+                    .arg(&voice.ref_audio_path)
+                    .arg("--out-dir")
+                    .arg(&out_dir)
+                    .arg("--language")
+                    .arg(&voice.language)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .env("PYTHONUNBUFFERED", "1")
+                    .env("HF_HUB_DISABLE_SYMLINKS", "1")
+                    .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+                    .env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+                    .env("FOR_DISABLE_CONSOLE_CTRL_HANDLER", "1");
+                if let Some(ref snap) = app_clone.paths.qwen3_snapshot_dir {
+                    cmd.arg("--model-dir").arg(snap);
+                    cmd.env("QWEN3_TTS_MODEL", snap);
+                    cmd.env("HF_HUB_OFFLINE", "1");
+                }
+                if let Some(ref wdir) = whisper_dir {
+                    cmd.arg("--whisper-dir").arg(wdir);
+                }
+                #[cfg(windows)]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+
+                let mut child: Child = cmd.spawn().map_err(|e| {
+                    DomainError::Adapter(format!("No se pudo lanzar entrenador LoRA: {e}"))
+                })?;
+
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let stderr_tail: Arc<Mutex<VecDeque<String>>> =
+                    Arc::new(Mutex::new(VecDeque::with_capacity(30)));
+                let stderr_tail_bg = Arc::clone(&stderr_tail);
+                let stderr_handle = stderr.map(|s| {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(s).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(mut buf) = stderr_tail_bg.lock() {
+                                if buf.len() >= 30 {
+                                    buf.pop_front();
+                                }
+                                buf.push_back(trimmed.to_string());
+                            }
+                        }
+                    })
+                });
+
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                let stdout_handle = stdout.map(|s| {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(s).lines().map_while(Result::ok) {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                });
+
+                let mut trainer_error: Option<String> = None;
+                let mut cancelled = false;
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(line) => {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                                let stage = val
+                                    .get("stage")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("training");
+                                let pct = val
+                                    .get("percent")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0)
+                                    .min(100) as u8;
+                                let msg = val
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let clips = val
+                                    .get("clips_count")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as usize);
+                                let audio_min = val
+                                    .get("audio_seconds")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|s| ((s / 60.0) * 10.0).round() as f32 / 10.0);
+                                let cur_ep = val
+                                    .get("current_epoch")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as usize);
+                                let tot_ep = val
+                                    .get("total_epochs")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as usize);
+                                if stage == "error" {
+                                    trainer_error = Some(if !msg.is_empty() {
+                                        msg.clone()
+                                    } else {
+                                        val.get("error")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("Error entrenando LoRA")
+                                            .to_string()
+                                    });
+                                }
+                                app_clone.update_lora_job(&job_id_clone, |j| {
+                                    j.stage = stage.to_string();
+                                    if !msg.is_empty() {
+                                        j.phase = msg;
+                                    }
+                                    if stage != "error" {
+                                        j.percent = pct.max(j.percent);
+                                    }
+                                    if clips.is_some() {
+                                        j.clips_count = clips;
+                                    }
+                                    if audio_min.is_some() {
+                                        j.audio_minutes = audio_min;
+                                    }
+                                    if cur_ep.is_some() {
+                                        j.current_epoch = cur_ep;
+                                    }
+                                    if tot_ep.is_some() {
+                                        j.total_epochs = tot_ep;
+                                    }
+                                });
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Ok(Some(_)) = child.try_wait() {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+
+                let status = child.wait().map_err(|e| {
+                    DomainError::Adapter(format!("Error esperando proceso LoRA: {e}"))
+                })?;
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+
+                if cancelled {
+                    app_clone.update_lora_job(&job_id_clone, |j| {
+                        j.status = JobStatus::Cancelled;
+                        j.stage = "cancelled".to_string();
+                        j.phase = "Entrenamiento cancelado".to_string();
+                    });
+                    return Ok(());
+                }
+
+                let sf_path = out_dir.join("adapter_model.safetensors");
+                if !status.success() || trainer_error.is_some() || !sf_path.is_file() {
+                    let tail = stderr_tail
+                        .lock()
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| b.iter().cloned().collect::<Vec<_>>().join(" // "))
+                        .unwrap_or_default();
+                    let err_msg = trainer_error.unwrap_or_else(|| {
+                        if tail.is_empty() {
+                            format!("Entrenador LoRA finalizó con código {status}")
+                        } else {
+                            format!("Entrenador LoRA falló: {tail}")
+                        }
+                    });
+                    return Err(DomainError::Adapter(err_msg));
+                }
+
+                let out_str = out_dir.to_string_lossy().into_owned();
+                app_clone.repo.set_voice_lora(&voice.id, Some(&out_str))?;
+                app_clone.update_lora_job(&job_id_clone, |j| {
+                    j.status = JobStatus::Completed;
+                    j.stage = "done".to_string();
+                    j.percent = 100;
+                    j.adapter_path = Some(out_str);
+                });
+                Ok(())
+            })();
+
+            if let Err(err) = run_res {
+                app_clone.update_lora_job(&job_id_clone, |j| {
+                    j.status = JobStatus::Failed;
+                    j.stage = "error".to_string();
+                    j.phase = "Error entrenando LoRA".to_string();
+                    j.error = Some(err.to_string());
+                });
+            }
+            if let Ok(mut cguard) = app_clone.lora_cancellers.lock() {
+                cguard.remove(&job_id_clone);
+            }
+        });
+
+        Ok(job)
     }
 }

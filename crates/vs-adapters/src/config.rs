@@ -17,6 +17,7 @@ pub struct StudioPaths {
     pub voices_packs_dir: PathBuf,
     pub qwen3_python: PathBuf,
     pub qwen3_worker_script: PathBuf,
+    pub qwen3_lora_trainer_script: PathBuf,
     pub qwen3_snapshot_dir: Option<PathBuf>,
     pub voxcpm2_python: PathBuf,
     pub voxcpm2_sidecar_script: PathBuf,
@@ -145,6 +146,7 @@ impl StudioPaths {
             .join("Scripts")
             .join("python.exe");
         let qwen3_worker_script = studio_root.join("workers").join("qwen3_tts_worker.py");
+        let qwen3_lora_trainer_script = studio_root.join("workers").join("qwen3_lora_trainer.py");
         let qwen3_snapshot_dir = find_qwen3_snapshot(&models_dir);
 
         let voxcpm2_python = data_dir
@@ -208,6 +210,7 @@ impl StudioPaths {
             voices_packs_dir,
             qwen3_python,
             qwen3_worker_script,
+            qwen3_lora_trainer_script,
             qwen3_snapshot_dir,
             voxcpm2_python,
             voxcpm2_sidecar_script,

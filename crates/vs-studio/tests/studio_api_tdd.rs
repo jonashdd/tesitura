@@ -3332,6 +3332,27 @@ async fn qwen3_speaker_identity_anchor_propagates_selectively_and_v4_phrase_cach
         k_unanchored, legacy_v4,
         "v5 phrase cache key must never collide with old v4 cache"
     );
+
+    // 6. Changing anchor weight in format_qwen3_ref_cache_sig must invalidate cached WAVs
+    let sig_amused =
+        vs_studio::app::format_qwen3_ref_cache_sig("sha_amu", "amused", "ref", "sha_def");
+    let sig_amused_no_anchor =
+        vs_studio::app::format_qwen3_ref_cache_sig("sha_amu", "amused", "ref", "");
+    assert_eq!(sig_amused, "sha_amu|amused|ref|sha_def@250");
+    assert_eq!(sig_amused_no_anchor, "sha_amu|amused|ref|");
+    assert_ne!(
+        compute_phrase_cache_key(EngineId::Qwen3Tts, "Hola", "", &sig_amused, 760, 24_000, 42),
+        compute_phrase_cache_key(
+            EngineId::Qwen3Tts,
+            "Hola",
+            "",
+            "sha_amu|amused|ref|sha_def@720",
+            760,
+            24_000,
+            42
+        ),
+        "anchor weight change must produce a distinct phrase cache key"
+    );
 }
 
 #[tokio::test]
@@ -3819,6 +3840,201 @@ async fn dynamic_phrase_sampling_boosts_dialogue_and_keeps_narration_grounded() 
     temps.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert!((temps[0] - 0.59).abs() < 0.001, "expected 0.59 narration temp, got {temps:?}");
     assert!((temps[1] - 0.72).abs() < 0.001, "expected 0.72 dialogue temp, got {temps:?}");
+}
+
+#[tokio::test]
+async fn qwen3_lora_fingerprint_propagation_and_api_endpoints() {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use vs_domain::audio_prep::write_wav_s16le;
+    use vs_studio::app::{
+        format_qwen3_ref_cache_sig, format_qwen3_ref_cache_sig_with_lora,
+        qwen3_lora_cache_fingerprint,
+    };
+
+    struct LoraSpyQwen3 {
+        lora_paths: Arc<Mutex<Vec<Option<PathBuf>>>>,
+    }
+    impl TtsEnginePort for LoraSpyQwen3 {
+        fn engine_id(&self) -> EngineId {
+            EngineId::Qwen3Tts
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn supports_batch(&self) -> bool {
+            true
+        }
+        fn synthesize(&self, req: &SynthRequest) -> Result<SynthOutput, vs_domain::error::DomainError> {
+            self.lora_paths.lock().unwrap().push(req.lora_adapter_path.clone());
+            Ok(SynthOutput {
+                samples: vec![0.05; 12_000],
+                sample_rate: 24_000,
+                duration_sec: 0.5,
+            })
+        }
+        fn synthesize_batch(
+            &self,
+            reqs: &[SynthRequest],
+        ) -> Result<Vec<SynthOutput>, vs_domain::error::DomainError> {
+            reqs.iter().map(|r| self.synthesize(r)).collect()
+        }
+        fn shutdown(&self) -> Result<(), vs_domain::error::DomainError> {
+            Ok(())
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let base = tmp.path();
+    let pack_dir = base.join("data").join("voices_packs").join("narrador_david_mx");
+    let lora_dir = pack_dir.join("lora_adapter");
+    fs::create_dir_all(&lora_dir).unwrap();
+    write_wav_s16le(&pack_dir.join("style_default.wav"), &vec![0.05f32; 24_000], 24_000).unwrap();
+    fs::write(pack_dir.join("style_default_ref.txt"), "Hola prueba.").unwrap();
+    let sf_path = lora_dir.join("adapter_model.safetensors");
+    fs::write(&sf_path, vec![1u8; 4096]).unwrap();
+    fs::write(lora_dir.join("adapter_config.json"), r#"{"r":16,"lora_alpha":32}"#).unwrap();
+
+    // Fingerprint changes when adapter weights change and stays clean when None
+    let fp1 = qwen3_lora_cache_fingerprint(Some(&lora_dir));
+    assert_eq!(fp1.len(), 16);
+    assert_eq!(qwen3_lora_cache_fingerprint(None), "");
+    let base_sig = format_qwen3_ref_cache_sig("sha", "default", "txt", "");
+    assert_eq!(
+        format_qwen3_ref_cache_sig_with_lora("sha", "default", "txt", "", ""),
+        base_sig
+    );
+    let lora_sig1 = format_qwen3_ref_cache_sig_with_lora("sha", "default", "txt", "", &fp1);
+    assert_ne!(lora_sig1, base_sig);
+    assert!(lora_sig1.ends_with(&format!("|lora:{fp1}")));
+
+    fs::write(&sf_path, vec![2u8; 4096]).unwrap();
+    let fp2 = qwen3_lora_cache_fingerprint(Some(&lora_dir));
+    assert_ne!(fp1, fp2);
+
+    // Wire StudioApp with David pack containing LoRA
+    let paths = StudioPaths::from_root(base.to_path_buf());
+    let playbooks = PlaybookCatalog::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../director/playbooks")).unwrap();
+    let repo = Arc::new(
+        SqliteProjectRepository::open(
+            paths.studio_db_path.clone(),
+            paths.refs_dir.clone(),
+            paths.legacy_omnivoice_db_path.clone(),
+            paths.legacy_voices_dir.clone(),
+        )
+        .unwrap(),
+    );
+    let qwen_spy = Arc::new(LoraSpyQwen3 {
+        lora_paths: Arc::new(Mutex::new(Vec::new())),
+    });
+    let vram = Arc::new(NvidiaVramGovernor::with_probe(Arc::new(|| Ok((8188, 600, 7588)))));
+    let app = StudioApp::with_engines(
+        paths,
+        playbooks,
+        vram,
+        Arc::new(FakeSineTts::new()),
+        Arc::clone(&qwen_spy) as Arc<dyn TtsEnginePort>,
+        Arc::new(FfmpegMaster::new()),
+        repo,
+    )
+    .unwrap();
+    let router = build_router(Arc::clone(&app));
+
+    // Missing job returns 404
+    let r404 = router
+        .clone()
+        .oneshot(Request::builder().uri("/api/lora/jobs/missing-id").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+    // Generate speech propagates David's LoRA path
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tts/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "text": "Una prueba rápida con LoRA activo.",
+                        "engine": "qwen3_tts",
+                        "voice_id": "narrador_david_mx",
+                        "niche": "terror",
+                        "seed": 42,
+                        "master_enabled": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let jid = serde_json::from_slice::<serde_json::Value>(
+        &to_bytes(res.into_body(), 1024 * 1024).await.unwrap(),
+    )
+    .unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut done = serde_json::Value::Null;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        let r = router
+            .clone()
+            .oneshot(Request::builder().uri(format!("/api/tts/jobs/{jid}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let j: serde_json::Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        if j["status"] == "completed" || j["status"] == "failed" {
+            done = j;
+            break;
+        }
+    }
+    assert_eq!(done["status"], "completed", "got {done}");
+    let seen = qwen_spy.lora_paths.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some(lora_dir.clone())]);
+
+    // Reroll also propagates LoRA path
+    let speech_id = done["speech"]["id"].as_str().unwrap();
+    let rr = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/speeches/{speech_id}/phrases/1/reroll"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rr.status(), StatusCode::OK);
+    let seen_after = qwen_spy.lora_paths.lock().unwrap().clone();
+    assert_eq!(seen_after.len(), 2);
+    assert_eq!(seen_after[1], Some(lora_dir.clone()));
+
+    // DELETE /api/voices/{id}/lora clears DB reference WITHOUT deleting voices_packs files!
+    let del = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/voices/narrador_david_mx/lora")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    let del_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(del.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert!(del_json["voice"]["lora_adapter_path"].is_null());
+    assert!(sf_path.is_file(), "voices_packs safetensors MUST never be deleted");
 }
 
 

@@ -56,6 +56,7 @@ impl SqliteProjectRepository {
                 instruct TEXT,
                 language TEXT NOT NULL DEFAULT 'es',
                 seed INTEGER,
+                lora_adapter_path TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -104,6 +105,7 @@ impl SqliteProjectRepository {
         .map_err(sql_err)?;
 
         Self::migrate_speeches_columns(&conn)?;
+        Self::migrate_voices_columns(&conn)?;
 
         let voices_starter_dir = legacy_voices_dir
             .parent()
@@ -163,6 +165,32 @@ impl SqliteProjectRepository {
             .map_err(sql_err)?;
         }
         Ok(())
+    }
+
+    fn migrate_voices_columns(conn: &Connection) -> Result<(), DomainError> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(voices)")
+            .map_err(sql_err)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?;
+
+        if !cols.iter().any(|c| c == "lora_adapter_path") {
+            conn.execute("ALTER TABLE voices ADD COLUMN lora_adapter_path TEXT", [])
+                .map_err(sql_err)?;
+        }
+        Ok(())
+    }
+
+    fn lora_weights_exist(raw_path: &str) -> bool {
+        let p = Path::new(raw_path.trim());
+        if p.is_dir() {
+            p.join("adapter_model.safetensors").is_file()
+        } else {
+            p.is_file()
+        }
     }
 
     fn read_optional_txt(path: &Path) -> Option<String> {
@@ -298,6 +326,13 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         ),
                     };
 
+                    let lora_dir = pack_dir.join("lora_adapter");
+                    let lora_adapter_path = if lora_dir.join("adapter_model.safetensors").is_file() {
+                        Some(lora_dir.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+
                     candidates.push(VoiceProfileRecord {
                         id: pack_id.to_string(),
                         name: display_name,
@@ -311,6 +346,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         created_at: ts.clone(),
                         styles,
                         reactions,
+                        lora_adapter_path,
                     });
                 }
             }
@@ -385,6 +421,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         created_at: ts.clone(),
                         styles: HashMap::new(),
                         reactions: HashMap::new(),
+                        lora_adapter_path: None,
                     });
                 }
             }
@@ -427,6 +464,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         created_at: ts.clone(),
                         styles: HashMap::new(),
                         reactions: HashMap::new(),
+                        lora_adapter_path: None,
                     });
                 }
             }
@@ -488,6 +526,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                                 created_at: ts.clone(),
                                 styles: HashMap::new(),
                                 reactions: HashMap::new(),
+                                lora_adapter_path: None,
                             });
                         }
                     }
@@ -505,8 +544,8 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                 .execute(
                     r#"
                     INSERT OR IGNORE INTO voices (
-                        id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, lora_adapter_path, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                     "#,
                     params![
                         v.id,
@@ -518,6 +557,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         v.instruct,
                         v.language,
                         v.seed,
+                        v.lora_adapter_path,
                         v.created_at
                     ],
                 )
@@ -541,6 +581,28 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                     ],
                 )
                 .map_err(sql_err)?;
+                if let Some(ref pack_lora) = v.lora_adapter_path {
+                    let existing_lora: Option<String> = conn
+                        .query_row(
+                            "SELECT lora_adapter_path FROM voices WHERE id = ?1",
+                            params![v.id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(sql_err)?
+                        .flatten();
+                    let needs_attach = existing_lora
+                        .as_deref()
+                        .map(|s| s.trim().is_empty() || !Self::lora_weights_exist(s))
+                        .unwrap_or(true);
+                    if needs_attach {
+                        conn.execute(
+                            "UPDATE voices SET lora_adapter_path = ?2 WHERE id = ?1",
+                            params![v.id, pack_lora],
+                        )
+                        .map_err(sql_err)?;
+                    }
+                }
                 for (style_key, clip) in &v.styles {
                     conn.execute(
                         r#"
@@ -611,7 +673,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at
+                SELECT id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at, lora_adapter_path
                 FROM voices
                 ORDER BY
                     CASE
@@ -643,6 +705,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                     created_at: row.get(9)?,
                     styles: HashMap::new(),
                     reactions: HashMap::new(),
+                    lora_adapter_path: row.get(10)?,
                 })
             })
             .map_err(sql_err)?
@@ -710,7 +773,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
             .map_err(|_| DomainError::Adapter("Mutex SQLite envenenado".into()))?;
         let mut found = conn
             .query_row(
-                "SELECT id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at FROM voices WHERE id = ?1",
+                "SELECT id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at, lora_adapter_path FROM voices WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(VoiceProfileRecord {
@@ -726,6 +789,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                         created_at: row.get(9)?,
                         styles: HashMap::new(),
                         reactions: HashMap::new(),
+                        lora_adapter_path: row.get(10)?,
                     })
                 },
             )
@@ -753,8 +817,8 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
         conn.execute(
             r#"
             INSERT INTO voices (
-                id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                id, name, source, ref_audio_path, ref_text, description, instruct, language, seed, lora_adapter_path, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 source = excluded.source,
@@ -763,7 +827,8 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                 description = excluded.description,
                 instruct = excluded.instruct,
                 language = excluded.language,
-                seed = excluded.seed
+                seed = excluded.seed,
+                lora_adapter_path = excluded.lora_adapter_path
             "#,
             params![
                 voice.id,
@@ -775,6 +840,7 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
                 voice.instruct,
                 voice.language,
                 voice.seed,
+                voice.lora_adapter_path,
                 ts
             ],
         )
@@ -940,6 +1006,22 @@ impl ProjectRepositoryPort for SqliteProjectRepository {
         conn.execute(
             "DELETE FROM voice_reactions WHERE voice_id = ?1 AND reaction_key = ?2",
             params![voice_id, reaction_key],
+        )
+        .map_err(sql_err)?;
+        Ok(())
+    }
+
+    fn set_voice_lora(&self, voice_id: &str, lora_path: Option<&str>) -> Result<(), DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Adapter("Mutex SQLite envenenado".into()))?;
+        let cleaned = lora_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE voices SET lora_adapter_path = ?1 WHERE id = ?2",
+            params![cleaned, voice_id],
         )
         .map_err(sql_err)?;
         Ok(())
