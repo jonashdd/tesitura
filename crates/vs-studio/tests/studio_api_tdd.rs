@@ -290,14 +290,12 @@ async fn elevenlabs_tts_api_tags_autotag_preview_async_generate_history_and_mp3_
     assert!(html_str.contains("Expresividad (Temperatura)"));
     assert!(html_str.contains("Mantener motor en VRAM"));
     assert!(html_str.contains("Opciones avanzadas"));
-    assert!(
-        !html_str.contains("VoxCPM2 48kHz"),
-        "dead VoxCPM2 48kHz UI must be removed"
-    );
-    assert!(
-        !html_str.contains("modal-design-voice") && !html_str.contains("Diseñar voz con IA"),
-        "dead AI Voice Design UI tied to VoxCPM2 must be removed"
-    );
+    assert!(html_str.contains("VoxCPM2 48kHz"));
+    assert!(html_str.contains("engine-switch-group"));
+    assert!(html_str.contains("modal-design-voice"));
+    assert!(html_str.contains("Controlable"));
+    assert!(html_str.contains("Clonación total"));
+    assert!(html_str.contains("Limpiar referencia"));
     assert!(
         !html_str.contains("Rápido (6)"),
         "muddy 6-step fast preset must be removed from UI"
@@ -4372,6 +4370,80 @@ async fn mcp_backend_protocol_tools_generate_audio_srt_and_guards() {
         .await
         .unwrap();
     assert_eq!(unk["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn voxcpm2_ultimate_mode_and_denoise_forward_and_emit_ready_segments() {
+    let (router, _tmp, _evictions, tts_spy) = make_test_router();
+
+    let res = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tts/generate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "text": "[whisper] Alguien tocó la puerta.\n\n[dramatic] Nadie respondió.",
+                        "engine": "voxcpm2",
+                        "voice_id": "narrador_david_mx",
+                        "voxcpm_mode": "ultimate",
+                        "denoise": true,
+                        "guidance_scale": 2.2,
+                        "quality_mode": "studio",
+                        "keep_warm": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let job_id = body["job_id"].as_str().unwrap().to_string();
+
+    let mut final_job = serde_json::Value::Null;
+    for _ in 0..80 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let jr = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tts/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j: serde_json::Value =
+            serde_json::from_slice(&to_bytes(jr.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        if matches!(j["status"].as_str(), Some("completed" | "failed" | "cancelled")) {
+            final_job = j;
+            break;
+        }
+    }
+    assert_eq!(final_job["status"].as_str(), Some("completed"), "job: {final_job}");
+
+    let ready_segs = final_job["ready_segments"].as_array().expect("ready_segments array");
+    assert!(
+        ready_segs.len() >= 2,
+        "expected VoxCPM2 job to publish ready_segments for live playback, got {ready_segs:?}"
+    );
+
+    let reqs = tts_spy.last_requests.lock().unwrap();
+    assert!(reqs.len() >= 2, "expected >=2 VoxCPM2 requests, got {}", reqs.len());
+    for req in reqs.iter() {
+        assert_eq!(req.voxcpm_mode.as_deref(), Some("ultimate"));
+        assert!(req.denoise, "denoise flag must forward to SynthRequest");
+        assert!(
+            req.instruct.is_none(),
+            "ultimate continuation mode must clear instruct, got {:?}",
+            req.instruct
+        );
+    }
 }
 
 

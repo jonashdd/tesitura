@@ -470,6 +470,20 @@ impl TtsEnginePort for VoxCpm2Sidecar {
         if let Some(seed) = req.seed {
             payload.insert("seed".into(), serde_json::json!(seed));
         }
+        if let Some(mode) = req
+            .voxcpm_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload.insert(
+                "voxcpm_mode".into(),
+                serde_json::Value::String(mode.to_string()),
+            );
+        }
+        if req.denoise {
+            payload.insert("denoise".into(), serde_json::Value::Bool(true));
+        }
 
         let req_json = serde_json::Value::Object(payload);
 

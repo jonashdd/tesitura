@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tesitura — Estudio Local de Voz (Qwen3-TTS 1.7B)</title>
+  <title>Tesitura — Estudio Local de Voz</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%230f1012'/%3E%3Crect x='25' y='25' width='12.5' height='25' rx='2.5' fill='%23f0f1eb'/%3E%3Crect x='43.75' y='25' width='12.5' height='50' rx='2.5' fill='%23d5953e'/%3E%3Crect x='62.5' y='25' width='12.5' height='25' rx='2.5' fill='%23f0f1eb'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -22,7 +22,7 @@
         </div>
         <div class="brand-copy">
           <span class="brand-name">Tesitura</span>
-          <span class="brand-sub">Estudio local · Qwen3-TTS</span>
+          <span id="rail-brand-sub" class="brand-sub">Estudio local · Qwen3-TTS</span>
         </div>
       </div>
 
@@ -242,6 +242,7 @@
                 <div class="setting-header">
                   <label class="setting-label">Voz</label>
                   <div class="voice-quick-links">
+                    <button id="btn-open-design-voice" class="link-action" type="button">+ Diseñar IA</button>
                     <button id="btn-open-upload-voice" class="link-action" type="button">+ Clonar</button>
                   </div>
                 </div>
@@ -265,22 +266,21 @@
                 </div>
               </div>
 
-              <!-- 2. Motor activo (Compact single-row status card) -->
+              <!-- 2. Motor activo (Dual-engine switcher) -->
               <div class="setting-block">
                 <div class="setting-header">
                   <label class="setting-label">Motor activo</label>
-                </div>
-                <div class="engine-status-strip">
-                  <div class="engine-strip-left">
-                    <strong class="engine-strip-title">Qwen3-TTS 1.7B</strong>
-                    <span class="engine-strip-sub">CUDA Graph · Batch GPU</span>
-                  </div>
                   <span id="model-ready-dot" class="status-pill warn">Sondeando</span>
                 </div>
+                <div id="engine-switch-group" class="segmented-control cols-2" role="radiogroup" aria-label="Motor de síntesis">
+                  <button type="button" class="seg-pill active" data-engine="qwen3_tts">Qwen3-TTS 1.7B</button>
+                  <button type="button" class="seg-pill" data-engine="voxcpm2">VoxCPM2 48kHz</button>
+                </div>
+                <div id="engine-active-desc" class="setting-desc">24 kHz másterizado a 48 kHz · CUDA Graph + Batch GPU + LoRA.</div>
               </div>
 
-              <!-- 3. Expresividad (Temperatura) -->
-              <div class="setting-block slider-block">
+              <!-- 3A. Expresividad (Qwen3-TTS) -->
+              <div class="setting-block slider-block" data-engine-only="qwen3_tts">
                 <div class="setting-header">
                   <label class="setting-label" for="sld-temp">Expresividad (Temperatura)</label>
                   <span id="val-temp" class="slider-val">0.62</span>
@@ -290,6 +290,30 @@
                   <span>1.10 Expresivo</span>
                 </div>
                 <input id="sld-temp" class="el-slider" type="range" min="0.40" max="1.10" step="0.05" value="0.62" />
+              </div>
+
+              <!-- 3B. Modo VoxCPM2 + Fidelidad CFG (VoxCPM2) -->
+              <div class="setting-block" data-engine-only="voxcpm2" hidden>
+                <div class="setting-header">
+                  <label class="setting-label">Modo de clonación</label>
+                </div>
+                <div id="voxcpm-mode-group" class="segmented-control cols-2" role="radiogroup" aria-label="Modo de clonación VoxCPM2">
+                  <button type="button" class="seg-pill active" data-voxcpm-mode="controllable">Controlable</button>
+                  <button type="button" class="seg-pill" data-voxcpm-mode="ultimate">Clonación total</button>
+                </div>
+                <div id="voxcpm-mode-desc" class="setting-desc">Aísla el timbre y aplica etiquetas de actuación ([whisper], [dramatic], etc.).</div>
+              </div>
+
+              <div class="setting-block slider-block" data-engine-only="voxcpm2" hidden>
+                <div class="setting-header">
+                  <label class="setting-label" for="sld-voxcpm-cfg">Fidelidad (CFG)</label>
+                  <span id="val-voxcpm-cfg" class="slider-val">2.00</span>
+                </div>
+                <div class="slider-poles">
+                  <span>1.30 Libre</span>
+                  <span>3.00 Fiel</span>
+                </div>
+                <input id="sld-voxcpm-cfg" class="el-slider" type="range" min="1.30" max="3.00" step="0.05" value="2.00" />
               </div>
 
               <!-- 4. Velocidad (Common via WSOLA atempo) -->
@@ -309,7 +333,7 @@
               <details class="advanced-details">
                 <summary class="advanced-summary">Opciones avanzadas</summary>
                 <div class="advanced-body">
-                  <div class="setting-block toggle-row">
+                  <div class="setting-block toggle-row" data-engine-only="qwen3_tts">
                     <div>
                       <div class="setting-label">Toma continua (sin cortes)</div>
                       <div class="setting-desc">Une oraciones del mismo tono dentro de cada párrafo (respeta pausas entre párrafos)</div>
@@ -320,7 +344,7 @@
                     </label>
                   </div>
 
-                  <div id="batch-size-block" class="setting-block">
+                  <div id="batch-size-block" class="setting-block" data-engine-only="qwen3_tts">
                     <div class="setting-header">
                       <label class="setting-label">Paralelismo GPU (Batch)</label>
                       <span id="val-batch-size" class="slider-val">3 tomas / lote</span>
@@ -332,6 +356,30 @@
                       <button type="button" class="seg-pill" data-batch-size="4">4</button>
                     </div>
                     <div id="batch-size-desc" class="setting-desc">Lote de 3 con Talker+CP CUDA Graph (~4.8 GB en generación; pico ~6.0–6.8 GB en vocoder). Probá 4 si tenés VRAM libre.</div>
+                  </div>
+
+                  <div class="setting-block" data-engine-only="voxcpm2" hidden>
+                    <div class="setting-header">
+                      <label class="setting-label">Calidad (Pasos LocDiT)</label>
+                      <span id="val-voxcpm-quality" class="slider-val">10 pasos</span>
+                    </div>
+                    <div id="voxcpm-quality-group" class="segmented-control cols-3" role="radiogroup" aria-label="Pasos LocDiT VoxCPM2">
+                      <button type="button" class="seg-pill" data-voxcpm-quality="fast">Rápido (8)</button>
+                      <button type="button" class="seg-pill active" data-voxcpm-quality="studio">Estudio (10)</button>
+                      <button type="button" class="seg-pill" data-voxcpm-quality="ultra">Ultra (14)</button>
+                    </div>
+                    <div class="setting-desc">Más pasos refinan armónicos a 48 kHz; Estudio (10) equilibra detalle y velocidad.</div>
+                  </div>
+
+                  <div class="setting-block toggle-row" data-engine-only="voxcpm2" hidden>
+                    <div>
+                      <div class="setting-label">Limpiar referencia (ZipEnhancer)</div>
+                      <div class="setting-desc">Reduce ruido de fondo del clip base antes de clonar (carga bajo demanda, 100% offline)</div>
+                    </div>
+                    <label class="switch">
+                      <input id="chk-voxcpm-denoise" type="checkbox" />
+                      <span class="switch-slider"></span>
+                    </label>
                   </div>
 
                   <div class="setting-block toggle-row">
@@ -356,7 +404,7 @@
                     </label>
                   </div>
 
-                  <div class="setting-block toggle-row">
+                  <div class="setting-block toggle-row" data-engine-only="qwen3_tts">
                     <div>
                       <div class="setting-label">Reacciones SFX (.wav)</div>
                       <div class="setting-desc">Inserta clips pregrabados en [sighs]/[chuckles]/[breath] (apagado = flujo más natural)</div>
@@ -407,6 +455,7 @@
             <span id="voices-total-pill" class="soft-pill">0 voces</span>
           </div>
           <div class="topbar-right">
+            <button id="btn-voices-design-top" class="btn-subtle sm" type="button">+ Diseñar voz IA</button>
             <button id="btn-voices-add-top" class="btn-black sm" type="button">+ Clonar voz (Audio / Video)</button>
           </div>
         </header>
@@ -462,7 +511,7 @@
           <span>Pulir puntuación al etiquetar</span>
         </label>
       </div>
-      <p class="autotag-engine-note">Qwen3-TTS Base agrupa las 28 etiquetas en 4 clips reales: base, dramático, animado y susurro.</p>
+      <p id="autotag-engine-note" class="autotag-engine-note">Qwen3-TTS Base agrupa las 28 etiquetas en 4 clips reales: base, dramático, animado y susurro.</p>
       <input id="inp-tag-search" class="autotag-search" type="search" autocomplete="off" placeholder="Buscar etiqueta o alias (ej. susurro, risa, pausa)..." />
     </div>
     <div id="autotag-palette-slot" class="autotag-palette-body">
@@ -537,6 +586,64 @@
         <div class="modal-actions">
           <button class="btn-subtle" data-close-modal="modal-upload-voice" type="button">Cancelar</button>
           <button id="btn-submit-upload" class="btn-black sm" type="submit">Guardar y normalizar voz</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL 2: DISEÑAR VOZ IA (VOXCPM2 POST /api/voices/design) -->
+  <div id="modal-design-voice" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Diseñar voz con IA (VoxCPM2)</h3>
+        <button class="btn-icon-plain" data-close-modal="modal-design-voice" type="button" aria-label="Cerrar">&times;</button>
+      </div>
+      <form id="form-design-voice" class="modal-body">
+        <div class="form-grid-2">
+          <label class="field-group">
+            <span>Nombre</span>
+            <input id="inp-des-name" class="input-clean" type="text" placeholder="Ej. Locutor Misterio" required />
+          </label>
+          <label class="field-group">
+            <span>Acento</span>
+            <select id="inp-des-accent" class="select-clean">
+              <option value="es-MX">Español Mexicano (es-MX)</option>
+              <option value="es-419">Latino Neutro (es-419)</option>
+              <option value="es-CO">Español Colombiano (es-CO)</option>
+              <option value="es-AR">Español Rioplatense (es-AR)</option>
+              <option value="es-ES">Español de España (es-ES)</option>
+              <option value="en">English (en)</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field-group">
+          <span>Género</span>
+          <select id="inp-des-gender" class="select-clean">
+            <option value="male">Masculina</option>
+            <option value="female">Femenina</option>
+            <option value="neutral">Neutra / Andrógina</option>
+          </select>
+        </label>
+
+        <label class="field-group">
+          <span>Descripción de la voz</span>
+          <textarea id="inp-des-desc" class="textarea-clean" rows="2" placeholder="Ej. voz grave masculina, calmada, cálida, ritmo narrativo de documental..." required></textarea>
+          <div class="design-presets-row">
+            <button type="button" class="design-preset-chip" data-design-preset="deep calm male baritone storyteller, intimate close mic, warm resonance">Misterio grave</button>
+            <button type="button" class="design-preset-chip" data-design-preset="warm articulate female documentary narrator, clear diction, poised pace">Documental cálida</button>
+            <button type="button" class="design-preset-chip" data-design-preset="bright energetic young narrator, crisp pacing, curious engaging tone">Curiosidad juvenil</button>
+          </div>
+        </label>
+
+        <label class="field-group">
+          <span>Texto de muestra (opcional)</span>
+          <textarea id="inp-des-sample" class="textarea-clean" rows="2" placeholder="Dejá vacío para usar la muestra automática del acento elegido..."></textarea>
+        </label>
+
+        <div class="modal-actions">
+          <button class="btn-subtle" data-close-modal="modal-design-voice" type="button">Cancelar</button>
+          <button id="btn-submit-design-voice" class="btn-black sm" type="submit">Crear voz con VoxCPM2</button>
         </div>
       </form>
     </div>

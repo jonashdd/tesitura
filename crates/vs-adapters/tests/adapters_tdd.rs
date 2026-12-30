@@ -2904,3 +2904,82 @@ fn ffmpeg_extracts_audio_from_mp4_video_and_rejects_silent_video() {
         "expected Spanish no-audio-track message, got: {err}"
     );
 }
+
+#[test]
+fn studio_paths_discovers_sibling_voxcpm_venv_and_sidecar_forwards_mode_and_denoise() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let studio_root = tmp.path().join("voicestudios");
+    fs::create_dir_all(studio_root.join("data")).unwrap();
+    let sibling_py = tmp
+        .path()
+        .join("VoxCPM")
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe");
+    fs::create_dir_all(sibling_py.parent().unwrap()).unwrap();
+    fs::write(&sibling_py, b"").unwrap();
+
+    // Ensure VOXCPM2_PYTHON doesn't shadow sibling discovery in this test
+    let paths = StudioPaths::from_root(studio_root);
+    if std::env::var("VOXCPM2_PYTHON").is_err() {
+        assert_eq!(paths.voxcpm2_python, sibling_py);
+    }
+
+    // Verify VoxCpm2Sidecar forwards voxcpm_mode and denoise in IPC JSON
+    let mock_script = tmp.path().join("mock_vox_mode.py");
+    let py_code = r#"
+import base64, json, struct, sys
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack("!I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+def recv():
+    hdr = sys.stdin.buffer.read(4)
+    if len(hdr) < 4:
+        return None
+    (n,) = struct.unpack("!I", hdr)
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+send({"op": "ready", "engine": "voxcpm2", "sdpa_kv_slice_patched": True})
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    op = msg.get("op")
+    if op == "synthesize":
+        assert msg.get("voxcpm_mode") == "ultimate", f"bad mode: {msg}"
+        assert msg.get("denoise") is True, f"bad denoise: {msg}"
+        sr = 48000
+        pcm = struct.pack("<480f", *([0.1] * 480))
+        send({
+            "op": "audio",
+            "audio_pcm_b64": base64.b64encode(pcm).decode("ascii"),
+            "audio_format": "f32le",
+            "sample_rate": sr,
+            "n_samples": 480,
+        })
+    elif op == "shutdown":
+        break
+"#;
+    fs::write(&mock_script, py_code).unwrap();
+
+    let host_paths = StudioPaths::from_root(PathBuf::from(r"C:\Users\josel\Documents\voicestudios"));
+    let python = if host_paths.voxcpm2_python.is_file() {
+        host_paths.voxcpm2_python
+    } else {
+        host_paths.runtime_python
+    };
+    let sidecar = VoxCpm2Sidecar::new(python, mock_script, tmp.path().to_path_buf(), None);
+    let out = sidecar
+        .synthesize(&SynthRequest {
+            text: "Prueba de modo ultimate.".into(),
+            voxcpm_mode: Some("ultimate".into()),
+            denoise: true,
+            ..Default::default()
+        })
+        .expect("sidecar should forward voxcpm_mode and denoise");
+    assert_eq!(out.sample_rate, 48_000);
+    sidecar.shutdown().expect("shutdown");
+}

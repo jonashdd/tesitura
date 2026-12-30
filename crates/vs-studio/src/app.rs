@@ -242,6 +242,10 @@ pub struct GenerateSpeechInput {
     pub continuous_take: bool,
     #[serde(default)]
     pub reaction_sfx: bool,
+    #[serde(default)]
+    pub voxcpm_mode: Option<String>,
+    #[serde(default)]
+    pub denoise: bool,
 }
 
 impl GenerateSpeechInput {
@@ -249,6 +253,20 @@ impl GenerateSpeechInput {
         match EngineId::resolve_alias(&self.engine) {
             Some(EngineId::Voxcpm2) => EngineId::Voxcpm2,
             _ => EngineId::Qwen3Tts,
+        }
+    }
+
+    pub fn resolved_voxcpm_mode(&self) -> Option<String> {
+        match self
+            .voxcpm_mode
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("controllable") => Some("controllable".to_string()),
+            Some("ultimate") => Some("ultimate".to_string()),
+            _ => None,
         }
     }
 
@@ -1086,6 +1104,8 @@ impl StudioApp {
             num_step: Some(10),
             temperature: None,
             top_p: None,
+            voxcpm_mode: None,
+            denoise: false,
         });
 
         let synth_out = match synth_res {
@@ -1421,6 +1441,8 @@ impl StudioApp {
                     num_step: Some(10),
                     temperature: None,
                     top_p: None,
+                    voxcpm_mode: None,
+                    denoise: false,
                 })?;
                 write_wav_s16le(&wav_path, &out.samples, out.sample_rate)?;
                 let meta_doc = serde_json::json!({
@@ -1986,6 +2008,23 @@ impl StudioApp {
         }
 
         let use_continuous = engine == EngineId::Qwen3Tts && input.continuous_take;
+        let voxcpm_mode = if engine == EngineId::Voxcpm2 {
+            input.resolved_voxcpm_mode()
+        } else {
+            None
+        };
+        let voxcpm_denoise = engine == EngineId::Voxcpm2 && input.denoise;
+        let voxcpm_cache_ctx = if engine == EngineId::Voxcpm2
+            && (voxcpm_mode.is_some() || voxcpm_denoise)
+        {
+            format!(
+                "m={}|d={}",
+                voxcpm_mode.as_deref().unwrap_or("auto"),
+                if voxcpm_denoise { 1 } else { 0 }
+            )
+        } else {
+            String::new()
+        };
 
         // Pre-scan incremental phrase disk cache BEFORE acquiring VRAM or launching any engine!
         // In continuous mode, chain `prev_cache_key` into the cache key for consecutive same-style
@@ -1996,11 +2035,19 @@ impl StudioApp {
             // Keep every continuous take anchored directly to the pristine studio master
             // `ref_code` + `ref_spk_embedding` (no recursive talker_codes blurring/drift).
             let allow_rolling_here = false;
-            let rolling_ctx = "";
+            let rolling_ctx = if engine == EngineId::Voxcpm2 {
+                voxcpm_cache_ctx.as_str()
+            } else {
+                ""
+            };
             let (inst_for_key, param_a, param_b) = match engine {
                 EngineId::Qwen3Tts => ("", clip.phrase_temp_millis, 24_000u32),
                 _ => (
-                    phrase.compiled_instruct.as_str(),
+                    if voxcpm_mode.as_deref() == Some("ultimate") {
+                        ""
+                    } else {
+                        phrase.compiled_instruct.as_str()
+                    },
                     guidance_scale_millis,
                     num_step,
                 ),
@@ -2212,6 +2259,8 @@ impl StudioApp {
                                 num_step: None,
                                 temperature: Some(clip.phrase_temp),
                                 top_p: Some(clip.phrase_top_p),
+                                voxcpm_mode: None,
+                                denoise: false,
                             }
                         })
                         .collect();
@@ -2321,6 +2370,20 @@ impl StudioApp {
                         touch_cache_file(cached_wav);
                         fs::copy(cached_wav, &wav_path)
                             .map_err(|e| DomainError::Io(e.to_string()))?;
+                        let dur =
+                            vs_domain::audio_prep::wav_duration_seconds(&wav_path).unwrap_or(0.0)
+                                as f32;
+                        self.update_job(job_id, |j| {
+                            j.ready_segments.push(ReadySegment {
+                                index: phrase.index,
+                                audio_url: format!(
+                                    "/api/audio/speeches/{speech_id}/segments/seg_{:03}.wav",
+                                    phrase.index
+                                ),
+                                duration_sec: dur,
+                            });
+                            j.ready_segments.sort_by_key(|s| s.index);
+                        });
                     } else {
                         let first_tag = phrase.tags.first().cloned();
                         let tag_label = first_tag
@@ -2345,9 +2408,10 @@ impl StudioApp {
                             j.percent = pct.min(80);
                         });
 
-                        // Pass instruct=None when compiled_instruct is empty so VoxCPM2 activates
-                        // true continuation mode (prompt_wav_path + prompt_text) without drift!
-                        let eff_instruct = if phrase.compiled_instruct.trim().is_empty() {
+                        // Pass instruct=None in ultimate continuation mode or when compiled_instruct is empty.
+                        let eff_instruct = if voxcpm_mode.as_deref() == Some("ultimate")
+                            || phrase.compiled_instruct.trim().is_empty()
+                        {
                             None
                         } else {
                             Some(phrase.compiled_instruct.clone())
@@ -2369,6 +2433,8 @@ impl StudioApp {
                             num_step: Some(num_step),
                             temperature: None,
                             top_p: None,
+                            voxcpm_mode: voxcpm_mode.clone(),
+                            denoise: voxcpm_denoise,
                         })?;
 
                         write_wav_atomic(cached_wav, &out.samples, out.sample_rate)?;
@@ -2383,6 +2449,15 @@ impl StudioApp {
                         self.update_job(job_id, |j| {
                             j.synthesized_count = synth_done;
                             j.prompt_cache_hits = pc_hits_delta;
+                            j.ready_segments.push(ReadySegment {
+                                index: phrase.index,
+                                audio_url: format!(
+                                    "/api/audio/speeches/{speech_id}/segments/seg_{:03}.wav",
+                                    phrase.index
+                                ),
+                                duration_sec: out.duration_sec,
+                            });
+                            j.ready_segments.sort_by_key(|s| s.index);
                         });
                     }
 
@@ -2821,6 +2896,8 @@ impl StudioApp {
                     num_step: None,
                     temperature: Some(phrase_temp),
                     top_p: Some(phrase_top_p),
+                    voxcpm_mode: None,
+                    denoise: false,
                 })
             } else {
                 self.vram.acquire(VramLeaseOwner::VoxCpm2Sidecar)?;
@@ -2852,6 +2929,8 @@ impl StudioApp {
                     num_step: Some(num_step),
                     temperature: None,
                     top_p: None,
+                    voxcpm_mode: None,
+                    denoise: false,
                 })
             };
 

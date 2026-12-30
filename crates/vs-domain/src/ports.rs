@@ -55,6 +55,10 @@ pub struct SynthRequest {
     pub temperature: Option<f64>,
     #[serde(default)]
     pub top_p: Option<f64>,
+    #[serde(default)]
+    pub voxcpm_mode: Option<String>,
+    #[serde(default)]
+    pub denoise: bool,
 }
 
 impl Default for SynthRequest {
@@ -75,6 +79,8 @@ impl Default for SynthRequest {
             num_step: Some(10),
             temperature: None,
             top_p: None,
+            voxcpm_mode: None,
+            denoise: false,
         }
     }
 }

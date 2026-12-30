@@ -15,6 +15,7 @@ Upgrades over the stock subprocess worker:
 """
 from __future__ import annotations
 
+import atexit
 import base64
 from collections import OrderedDict
 import contextlib
@@ -23,6 +24,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -46,9 +48,110 @@ _DEFAULT_CHECKPOINT_REVISION = "7936080b41163874f38610f46f438e2c0757f9fd"
 _CUDA_ARCH_TAG = re.compile(r"^(sm|compute)_(\d+)([a-z]?)$")
 
 _MODEL = None
+_DENOISER = None
+_DENOISER_FAILED = False
+_DENOISE_CACHE: OrderedDict[tuple, str] = OrderedDict()
+_DENOISE_CACHE_MAX = 8
 _PROMPT_CACHE: OrderedDict[tuple, dict] = OrderedDict()
 _SDPA_PATCH_APPLIED = False
 _send_lock = threading.Lock()
+_LOCAL_ZIPENHANCER_REL = os.path.join(
+    ".cache",
+    "modelscope",
+    "models",
+    "iic--speech_zipenhancer_ans_multiloss_16k_base",
+    "snapshots",
+    "master",
+)
+
+
+def _cleanup_denoise_cache() -> None:
+    while _DENOISE_CACHE:
+        _, path = _DENOISE_CACHE.popitem(last=False)
+        if path and os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+atexit.register(_cleanup_denoise_cache)
+
+
+def _get_denoiser():
+    global _DENOISER, _DENOISER_FAILED
+    if _DENOISER is not None:
+        return _DENOISER
+    if _DENOISER_FAILED:
+        return None
+    try:
+        from voxcpm.zipenhancer import ZipEnhancer
+
+        home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+        local_dir = os.path.join(home, _LOCAL_ZIPENHANCER_REL) if home else ""
+        model_id = (
+            local_dir
+            if local_dir and os.path.isdir(local_dir)
+            else "iic/speech_zipenhancer_ans_multiloss_16k_base"
+        )
+        _DENOISER = ZipEnhancer(model_id)
+        return _DENOISER
+    except Exception as exc:
+        _DENOISER_FAILED = True
+        print(
+            f"voxcpm2_fast_worker: lazy ZipEnhancer unavailable ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _maybe_denoise_ref(ref_audio: str | None) -> str | None:
+    if not ref_audio or not os.path.exists(ref_audio):
+        return ref_audio
+    st = os.stat(ref_audio)
+    key = (ref_audio, st.st_mtime_ns, st.st_size)
+    cached = _DENOISE_CACHE.get(key)
+    if cached and os.path.exists(cached):
+        _DENOISE_CACHE.move_to_end(key)
+        return cached
+    denoiser = _get_denoiser()
+    if denoiser is None:
+        return ref_audio
+    fd, tmp_path = tempfile.mkstemp(prefix="vs_voxcpm2_dn_", suffix=".wav")
+    os.close(fd)
+    try:
+        denoiser.enhance(ref_audio, output_path=tmp_path, normalize_loudness=False)
+        # Normalize loudness via soundfile instead of torchaudio.load/save (avoids broken torchcodec DLL on Windows PyTorch 2.10).
+        import soundfile as sf
+        import torch
+        import torchaudio
+
+        data, sr = sf.read(tmp_path, dtype="float32", always_2d=True)
+        wav = torch.from_numpy(data.T.copy())
+        loudness = torchaudio.functional.loudness(wav, sr)
+        if torch.isfinite(loudness).all():
+            wav = torchaudio.functional.gain(wav, float(-20.0 - loudness))
+            wav = wav.clamp(-1.0, 1.0)
+            sf.write(tmp_path, wav.T.numpy(), sr)
+    except Exception as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        print(
+            f"voxcpm2_fast_worker: denoise failed ({type(exc).__name__}: {exc}); using original ref.",
+            file=sys.stderr,
+        )
+        return ref_audio
+    _DENOISE_CACHE[key] = tmp_path
+    while len(_DENOISE_CACHE) > _DENOISE_CACHE_MAX:
+        _, old_path = _DENOISE_CACHE.popitem(last=False)
+        if old_path and os.path.exists(old_path):
+            try:
+                os.unlink(old_path)
+            except OSError:
+                pass
+    return tmp_path
 
 
 # -- wire protocol -----------------------------------------------------------
@@ -156,13 +259,32 @@ def _patch_minicpm_sdpa() -> bool:
         k_slice = key_cache[:, :, :end_pos, :]
         v_slice = value_cache[:, :, :end_pos, :]
 
-        attn_output = torch.nn.functional.scaled_dot_product_attention(
-            query_states,
-            k_slice,
-            v_slice,
-            attn_mask=None,
-            enable_gqa=True,
-        )
+        # Reshape GQA Q from (B, H, 1, D) -> (B, H_kv, G, D) so K/V share head count
+        # with Q (enable_gqa=False). On Windows PyTorch 2.10 + RTX 4060, this unlocks
+        # fused SDPA kernels (105.6 ms -> 9.0 ms micro-bench) instead of slow math fallback.
+        num_groups = self.num_heads // self.num_key_value_heads
+        if (
+            query_states.is_cuda
+            and num_groups > 1
+            and self.num_heads % self.num_key_value_heads == 0
+        ):
+            q_gqa = query_states.reshape(
+                bsz, self.num_key_value_heads, num_groups, self.head_dim
+            )
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                q_gqa,
+                k_slice,
+                v_slice,
+                attn_mask=None,
+            ).reshape(bsz, self.num_heads, 1, self.head_dim)
+        else:
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                query_states,
+                k_slice,
+                v_slice,
+                attn_mask=None,
+                enable_gqa=True,
+            )
         attn_output = (
             attn_output.transpose(1, 2)
             .contiguous()
@@ -437,19 +559,34 @@ def _to_pcm_b64(wav, audio_format: str = "s16le") -> tuple[str, int]:
 
 def generation_kwargs(text: str, **options) -> dict:
     ref_audio = options.get("ref_audio") or None
-    controls = []
-    if not ref_audio and options.get("description"):
-        controls.append(options["description"])
-    if options.get("instruct"):
-        controls.append(options["instruct"])
+    mode = str(options.get("voxcpm_mode") or "").strip().lower()
     inline = re.match(r"^\s*\(([^()]*)\)\s*(.*)$", text, re.DOTALL)
     if inline:
-        controls.append(inline.group(1))
+        inline_ctrl = inline.group(1)
         text = inline.group(2)
+    else:
+        inline_ctrl = ""
+
+    controls = []
+    if mode != "ultimate":
+        if not ref_audio and options.get("description"):
+            controls.append(options["description"])
+        if options.get("instruct"):
+            controls.append(options["instruct"])
+        if inline_ctrl:
+            controls.append(inline_ctrl)
     control = ", ".join(part.strip() for part in controls if part.strip())
     control = " ".join(control.replace("(", " ").replace(")", " ").split())
     ref_text = (options.get("ref_text") or "").strip()
-    continuation = bool(ref_audio and ref_text and not control)
+
+    if mode == "ultimate":
+        continuation = bool(ref_audio and ref_text)
+        control = ""
+    elif mode == "controllable":
+        continuation = False
+    else:
+        continuation = bool(ref_audio and ref_text and not control)
+
     max_len = min(4096, max(256, len(text) * 6))
     try:
         inference_timesteps = int(options.get("num_step", 8))
@@ -534,13 +671,26 @@ def _handle_synthesize(msg: dict, stdout) -> None:
     prompt_wav_path = kwargs["prompt_wav_path"]
     prompt_text = kwargs["prompt_text"]
 
+    if msg.get("denoise") and ref_wav_path:
+        with _heartbeating(stdout, "denoising"):
+            enhanced_ref = _maybe_denoise_ref(ref_wav_path)
+        if enhanced_ref and enhanced_ref != ref_wav_path:
+            if prompt_wav_path == ref_wav_path:
+                prompt_wav_path = enhanced_ref
+            ref_wav_path = enhanced_ref
+            kwargs["reference_wav_path"] = enhanced_ref
+            kwargs["prompt_wav_path"] = prompt_wav_path
+
     tts_model = getattr(model, "tts_model", None)
-    can_use_prompt_cache = (
-        bool(ref_wav_path or prompt_wav_path)
-        and tts_model is not None
+    has_prompt_api = bool(
+        tts_model is not None
         and hasattr(tts_model, "build_prompt_cache")
-        and hasattr(tts_model, "generate_with_prompt_cache")
+        and (
+            hasattr(tts_model, "generate_with_prompt_cache")
+            or hasattr(tts_model, "_generate_with_prompt_cache")
+        )
     )
+    can_use_prompt_cache = bool(ref_wav_path or prompt_wav_path) and has_prompt_api
 
     prompt_cache_hit = False
     with _heartbeating(stdout, "generating"):
@@ -553,17 +703,33 @@ def _handle_synthesize(msg: dict, stdout) -> None:
             )
             target_text = re.sub(r"\s+", " ", kwargs["text"].replace("\n", " "))
             with torch.inference_mode():
-                result = tts_model.generate_with_prompt_cache(
-                    target_text=target_text,
-                    prompt_cache=cached,
-                    min_len=2,
-                    max_len=kwargs["max_len"],
-                    inference_timesteps=kwargs["inference_timesteps"],
-                    cfg_value=kwargs["cfg_value"],
-                    retry_badcase=False,
-                    retry_badcase_max_times=1,
-                )
-                wav_tensor = result[0] if isinstance(result, tuple) else result
+                if hasattr(tts_model, "generate_with_prompt_cache"):
+                    result = tts_model.generate_with_prompt_cache(
+                        target_text=target_text,
+                        prompt_cache=cached,
+                        min_len=2,
+                        max_len=kwargs["max_len"],
+                        inference_timesteps=kwargs["inference_timesteps"],
+                        cfg_value=kwargs["cfg_value"],
+                        retry_badcase=False,
+                        retry_badcase_max_times=1,
+                    )
+                    wav_tensor = result[0] if isinstance(result, tuple) else result
+                else:
+                    from voxcpm.model.utils import next_and_close
+
+                    gen = tts_model._generate_with_prompt_cache(
+                        target_text=target_text,
+                        prompt_cache=cached,
+                        min_len=2,
+                        max_len=kwargs["max_len"],
+                        inference_timesteps=kwargs["inference_timesteps"],
+                        cfg_value=kwargs["cfg_value"],
+                        retry_badcase=False,
+                        retry_badcase_max_times=1,
+                        streaming=False,
+                    )
+                    wav_tensor, _, _ = next_and_close(gen)
                 wav = wav_tensor.squeeze(0).detach().float().cpu().numpy()
         else:
             with torch.inference_mode():
@@ -639,6 +805,10 @@ def main() -> int:
                 _handle_synthesize(msg, stdout)
             elif op == "shutdown":
                 _PROMPT_CACHE.clear()
+                _cleanup_denoise_cache()
+                torch = sys.modules.get("torch")
+                if torch is not None and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 return 0
             else:
                 _send(

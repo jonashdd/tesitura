@@ -77,26 +77,87 @@ fn find_voxcpm2_snapshot(models_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let snaps_root = models_dir
-        .join("models--openbmb--VoxCPM2")
-        .join("snapshots");
-    let entries = fs::read_dir(snaps_root).ok()?;
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
+
+    let mut search_roots = vec![models_dir.to_path_buf()];
+    if let Ok(user_profile) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let hf_hub = PathBuf::from(user_profile)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub");
+        if !search_roots.contains(&hf_hub) {
+            search_roots.push(hf_hub);
         }
-        let has_cfg = dir.join("config.json").is_file();
-        let has_tok = dir.join("tokenizer.json").is_file() || dir.join("tokenizer.model").is_file();
-        let has_weights =
-            dir.join("model.safetensors").is_file() || dir.join("pytorch_model.bin").is_file();
-        let has_vae =
-            dir.join("audiovae.safetensors").is_file() || dir.join("audiovae.pth").is_file();
-        if has_cfg && has_tok && has_weights && has_vae {
-            return Some(dir);
+    }
+
+    for root in search_roots {
+        let snaps_root = root
+            .join("models--openbmb--VoxCPM2")
+            .join("snapshots");
+        let Ok(entries) = fs::read_dir(snaps_root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let has_cfg = dir.join("config.json").is_file();
+            let has_tok =
+                dir.join("tokenizer.json").is_file() || dir.join("tokenizer.model").is_file();
+            let has_weights =
+                dir.join("model.safetensors").is_file() || dir.join("pytorch_model.bin").is_file();
+            let has_vae =
+                dir.join("audiovae.safetensors").is_file() || dir.join("audiovae.pth").is_file();
+            if has_cfg && has_tok && has_weights && has_vae {
+                return Some(dir);
+            }
         }
     }
     None
+}
+
+fn find_voxcpm2_python(studio_root: &Path, data_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("VOXCPM2_PYTHON") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() && p.is_file() {
+            return p;
+        }
+    }
+
+    let canonical = data_dir
+        .join("engines")
+        .join("voxcpm2")
+        .join("voxcpm2")
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe");
+    if canonical.is_file() {
+        return canonical;
+    }
+
+    let alt_local = data_dir
+        .join("engines")
+        .join("voxcpm2")
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe");
+    if alt_local.is_file() {
+        return alt_local;
+    }
+
+    if let Some(parent) = studio_root.parent() {
+        let sibling = parent
+            .join("VoxCPM")
+            .join(".venv")
+            .join("Scripts")
+            .join("python.exe");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+
+    canonical
 }
 
 impl StudioPaths {
@@ -149,13 +210,7 @@ impl StudioPaths {
         let qwen3_lora_trainer_script = studio_root.join("workers").join("qwen3_lora_trainer.py");
         let qwen3_snapshot_dir = find_qwen3_snapshot(&models_dir);
 
-        let voxcpm2_python = data_dir
-            .join("engines")
-            .join("voxcpm2")
-            .join("voxcpm2")
-            .join(".venv")
-            .join("Scripts")
-            .join("python.exe");
+        let voxcpm2_python = find_voxcpm2_python(&studio_root, &data_dir);
         let fast_worker_script = studio_root
             .join("workers")
             .join("voxcpm2_fast_worker.py");
