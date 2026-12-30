@@ -2608,6 +2608,7 @@ button, input, select, textarea {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
   background: var(--surface-subtle);
 }
 
@@ -2891,7 +2892,7 @@ button, input, select, textarea {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 440px;
+  max-height: min(62vh, 480px);
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 4px;
@@ -2900,11 +2901,12 @@ button, input, select, textarea {
 .picker-row {
   border: 1px solid var(--border);
   border-radius: 11px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
   max-width: 100%;
   overflow: hidden;
   box-sizing: border-box;
@@ -2924,12 +2926,14 @@ button, input, select, textarea {
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .picker-row .selector-title-row {
   flex-wrap: wrap;
-  gap: 5px;
+  row-gap: 4px;
+  column-gap: 6px;
+  align-items: center;
 }
 
 .picker-row .selector-title {
