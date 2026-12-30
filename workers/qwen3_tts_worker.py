@@ -64,6 +64,13 @@ _PROMPT_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _SPEAKER_EMB_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _CP_GRAPH_CACHE: dict[tuple[int, int, bool], object] = {}
 _CP_GRAPH_FAILED_KEYS: set[tuple[int, int, bool]] = set()
+_CP_GRAPH_POOL = None
+_TALKER_STATIC_MAX_LEN = 1024
+_TALKER_KV_POOL = None
+_TALKER_GRAPH_POOL = None
+_TALKER_GRAPH_CACHE: dict[int, object] = {}
+_TALKER_GRAPH_FAILED_KEYS: set[int] = set()
+_TALKER_STATIC_CACHE_CLS = None
 _ACTIVE_SUBTALKER_SAMPLING: tuple[list[float], list[float]] | None = None
 _send_lock = threading.Lock()
 
@@ -272,8 +279,14 @@ def _sample_code_predictor_gpu(
         return torch.argmax(logits, dim=-1, keepdim=True)
     logits = logits.float() * inv_temp_buf
     if top_k > 0 and top_k < logits.shape[-1]:
-        kth = torch.topk(logits, top_k, dim=-1).values[..., -1:]
-        logits = logits.masked_fill(logits < kth, float("-inf"))
+        vals, idx = torch.topk(logits, top_k, dim=-1, sorted=True)
+        probs = F.softmax(vals, dim=-1)
+        cumprobs = probs.cumsum(dim=-1)
+        remove = (cumprobs - probs) > top_p_buf
+        remove[..., 0] = False
+        probs = probs.masked_fill(remove, 0.0)
+        picked = torch.multinomial(probs, num_samples=1)
+        return idx.gather(-1, picked)
     sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
     probs = F.softmax(sorted_logits, dim=-1)
     cumprobs = probs.cumsum(dim=-1)
@@ -285,6 +298,32 @@ def _sample_code_predictor_gpu(
     return torch.multinomial(probs, num_samples=1)
 
 
+def _cp_sdpa(q, k, v, is_causal: bool, use_cudnn: bool, force_contig: bool, scaling: float, causal_mask_2x2=None):
+    import torch
+    import torch.nn.functional as F
+
+    if force_contig:
+        k = k.contiguous()
+        v = v.contiguous()
+    if use_cudnn:
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, enable_gqa=True)
+
+    batch_size, n_heads, q_len, head_dim = q.shape
+    n_kv = k.shape[1]
+    n_rep = n_heads // n_kv
+    kv_len = k.shape[2]
+    q_g = q.view(batch_size, n_kv, n_rep * q_len, head_dim)
+    scores = torch.matmul(q_g, k.transpose(-2, -1)) * scaling
+    if is_causal and q_len == 2 and causal_mask_2x2 is not None:
+        scores = scores.view(batch_size, n_kv, n_rep, q_len, kv_len) + causal_mask_2x2
+        scores = scores.view(batch_size, n_kv, n_rep * q_len, kv_len)
+    probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    return torch.matmul(probs, v).view(batch_size, n_heads, q_len, head_dim)
+
+
 class FastCodePredictorGraph:
     """Pure-PyTorch CUDA-Graph wrapper for Qwen3-TTS's 15-step acoustic code predictor.
 
@@ -293,7 +332,7 @@ class FastCodePredictorGraph:
     native PyTorch multinomial RNG diversity across replays.
     """
 
-    def __init__(self, cp_mod, batch_size: int, top_k: int = 50, do_sample: bool = True):
+    def __init__(self, cp_mod, batch_size: int, top_k: int = 50, do_sample: bool = True, graph_pool=None):
         from types import SimpleNamespace
         import torch
         from qwen_tts.core.models.modeling_qwen3_tts import apply_rotary_pos_emb
@@ -342,6 +381,13 @@ class FastCodePredictorGraph:
             device=self.device,
             dtype=self.dtype,
         )
+        self.causal_mask_2x2 = torch.tensor(
+            [[[[0.0, float("-inf")], [0.0, 0.0]]]],
+            device=self.device,
+            dtype=torch.float32,
+        )
+        self.n_heads = int(cp_cfg.num_attention_heads)
+        self.use_cudnn, self.force_contig = self._probe_cudnn_sdpa()
 
         with torch.inference_mode():
             stream = torch.cuda.Stream(device=self.device)
@@ -352,12 +398,50 @@ class FastCodePredictorGraph:
             torch.cuda.current_stream(device=self.device).wait_stream(stream)
 
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
-                self._run_body()
+            if graph_pool is not None:
+                with torch.cuda.graph(self.graph, pool=graph_pool):
+                    self._run_body()
+            else:
+                with torch.cuda.graph(self.graph):
+                    self._run_body()
+
+    def _probe_cudnn_sdpa(self) -> tuple[bool, bool]:
+        import torch
+
+        q2 = torch.zeros((self.B, self.n_heads, 2, self.head_dim), device=self.device, dtype=self.dtype)
+        q1 = torch.zeros((self.B, self.n_heads, 1, self.head_dim), device=self.device, dtype=self.dtype)
+        for force_contig in (False, True):
+            try:
+                with torch.inference_mode():
+                    _ = _cp_sdpa(
+                        q2,
+                        self.k_cache[0, :, :, :2, :],
+                        self.v_cache[0, :, :, :2, :],
+                        True,
+                        True,
+                        force_contig,
+                        self.head_dim ** -0.5,
+                    )
+                    _ = _cp_sdpa(
+                        q1,
+                        self.k_cache[0, :, :, :3, :],
+                        self.v_cache[0, :, :, :3, :],
+                        False,
+                        True,
+                        force_contig,
+                        self.head_dim ** -0.5,
+                    )
+                return True, force_contig
+            except Exception:
+                continue
+        print(
+            f"[qwen3_worker] cuDNN SDPA unavailable for code_predictor B={self.B}; using explicit GQA matmul",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False, False
 
     def _layer_step(self, x, start_pos: int, seq_len: int):
-        import torch.nn.functional as F
-
         end_pos = start_pos + seq_len
         cos = self.cos_all[:, start_pos:end_pos, :]
         sin = self.sin_all[:, start_pos:end_pos, :]
@@ -375,12 +459,15 @@ class FastCodePredictorGraph:
             q, k = self._apply_rotary_pos_emb(q, k, cos, sin)
             self.k_cache[li, :, :, start_pos:end_pos, :].copy_(k)
             self.v_cache[li, :, :, start_pos:end_pos, :].copy_(v)
-            out = F.scaled_dot_product_attention(
+            out = _cp_sdpa(
                 q,
                 self.k_cache[li, :, :, :end_pos, :],
                 self.v_cache[li, :, :, :end_pos, :],
-                is_causal=(seq_len > 1),
-                enable_gqa=True,
+                seq_len > 1,
+                self.use_cudnn,
+                self.force_contig,
+                attn.scaling,
+                self.causal_mask_2x2 if seq_len == 2 else None,
             )
             out = out.transpose(1, 2).reshape(self.B, seq_len, -1)
             x = res + attn.o_proj(out)
@@ -483,9 +570,16 @@ def _install_fast_code_predictor(model) -> bool:
 
         graph = _CP_GRAPH_CACHE.get(key)
         if graph is None:
+            global _CP_GRAPH_POOL
             try:
+                if _CP_GRAPH_POOL is None:
+                    _CP_GRAPH_POOL = torch.cuda.graphs.graph_pool_handle()
                 graph = FastCodePredictorGraph(
-                    cp, batch_size=batch_size, top_k=top_k, do_sample=do_sample
+                    cp,
+                    batch_size=batch_size,
+                    top_k=top_k,
+                    do_sample=do_sample,
+                    graph_pool=_CP_GRAPH_POOL,
                 )
                 _CP_GRAPH_CACHE[key] = graph
                 print(
@@ -524,6 +618,507 @@ def _install_fast_code_predictor(model) -> bool:
 
     cp.generate = _fast_cp_generate
     cp._vs_cuda_graph_installed = True
+    return True
+
+
+def _talker_sdpa(q, k, v, attn_mask, use_cudnn: bool, scaling: float):
+    import torch
+    import torch.nn.functional as F
+
+    if use_cudnn:
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, enable_gqa=True)
+
+    batch_size, n_heads, _, head_dim = q.shape
+    n_kv = k.shape[1]
+    n_rep = n_heads // n_kv
+    q_g = q.view(batch_size, n_kv, n_rep, head_dim)
+    scores = torch.matmul(q_g, k.transpose(-2, -1)) * scaling + attn_mask
+    probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+    return torch.matmul(probs, v).view(batch_size, n_heads, 1, head_dim)
+
+
+def _extract_kv_from_cache(pkv, n_layers: int):
+    layers = getattr(pkv, "layers", None)
+    if layers is not None and len(layers) >= n_layers:
+        return [(layers[i].keys, layers[i].values) for i in range(n_layers)]
+    kc = getattr(pkv, "key_cache", None)
+    vc = getattr(pkv, "value_cache", None)
+    if kc is not None and vc is not None and len(kc) >= n_layers:
+        return [(kc[i], vc[i]) for i in range(n_layers)]
+    raise RuntimeError(f"Unsupported past_key_values cache type: {type(pkv).__name__}")
+
+
+class _TalkerStaticKVPool:
+    """Single contiguous static KV + mask + RoPE backing pool shared across Talker graphs."""
+
+    def __init__(self, talker_model, max_batch: int, max_len: int = _TALKER_STATIC_MAX_LEN):
+        import torch
+
+        cfg = talker_model.config
+        self.n_layers = int(cfg.num_hidden_layers)
+        self.n_heads = int(cfg.num_attention_heads)
+        self.n_kv = int(cfg.num_key_value_heads)
+        self.head_dim = int(getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads))
+        self.hidden_size = int(cfg.hidden_size)
+        self.max_batch = int(max_batch)
+        self.max_len = int(max_len)
+
+        first_param = next(talker_model.parameters())
+        self.device = first_param.device
+        self.dtype = first_param.dtype
+
+        self.k_cache = torch.zeros(
+            (self.n_layers, self.max_batch, self.n_kv, self.max_len, self.head_dim),
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.v_cache = torch.zeros(
+            (self.n_layers, self.max_batch, self.n_kv, self.max_len, self.head_dim),
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.attn_mask_buf = torch.full(
+            (self.max_batch, 1, 1, self.max_len),
+            float("-inf"),
+            device=self.device,
+            dtype=self.dtype,
+        )
+
+        dummy = torch.empty((1, self.max_len, self.hidden_size), device=self.device, dtype=self.dtype)
+        pos_all = torch.arange(self.max_len, device=self.device).view(1, 1, self.max_len).expand(3, 1, self.max_len)
+        cos_all, sin_all = talker_model.rotary_emb(dummy, pos_all)
+        self.cos_table = cos_all[0, 0].contiguous().to(dtype=self.dtype)
+        self.sin_table = sin_all[0, 0].contiguous().to(dtype=self.dtype)
+
+    def populate_from_prefill(self, kv_pairs, attention_mask, batch_size: int, prefill_len: int) -> None:
+        import torch
+
+        for li in range(self.n_layers):
+            k_p, v_p = kv_pairs[li]
+            self.k_cache[li, :batch_size, :, :prefill_len, :].copy_(k_p)
+            self.v_cache[li, :batch_size, :, :prefill_len, :].copy_(v_p)
+
+        mask_view = self.attn_mask_buf[:batch_size]
+        mask_view.fill_(float("-inf"))
+        if attention_mask is not None and attention_mask.ndim == 2:
+            valid = attention_mask[:, :prefill_len].bool().view(batch_size, 1, 1, prefill_len)
+            zeros = torch.zeros_like(mask_view[:, :, :, :prefill_len])
+            mask_view[:, :, :, :prefill_len].copy_(torch.where(valid, zeros, mask_view[:, :, :, :prefill_len]))
+        else:
+            mask_view[:, :, :, :prefill_len].zero_()
+
+
+def _get_talker_static_cache_cls():
+    global _TALKER_STATIC_CACHE_CLS
+    if _TALKER_STATIC_CACHE_CLS is not None:
+        return _TALKER_STATIC_CACHE_CLS
+
+    try:
+        from transformers.cache_utils import Cache as _BaseCache
+    except Exception:
+        _BaseCache = object
+
+    class _TalkerStaticCache(_BaseCache):
+        """Lightweight transformers Cache facade backed by `_TalkerStaticKVPool`."""
+
+        def __init__(self, pool, batch_size: int, n_layers: int, max_len: int, seen_tokens: int = 0):
+            if _BaseCache is not object:
+                super().__init__(layers=[])
+            self.pool = pool
+            self.batch_size = int(batch_size)
+            self.n_layers = int(n_layers)
+            self.max_len = int(max_len)
+            self._seen_tokens = int(seen_tokens)
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self._seen_tokens
+
+        def get_max_cache_shape(self, layer_idx: int = 0):
+            return None
+
+        def __len__(self) -> int:
+            return self.n_layers
+
+        def crop(self, max_length: int) -> None:
+            if max_length < 0:
+                new_len = self._seen_tokens + int(max_length)
+            else:
+                new_len = int(max_length)
+            new_len = max(0, min(self.max_len, new_len))
+            self._seen_tokens = new_len
+            if self.pool is not None and hasattr(self.pool, "attn_mask_buf"):
+                self.pool.attn_mask_buf[: self.batch_size, :, :, new_len:].fill_(float("-inf"))
+
+        def to_dynamic_cache(self):
+            from transformers.cache_utils import DynamicCache
+
+            dyn = DynamicCache()
+            s = max(0, min(self.max_len, self._seen_tokens))
+            for li in range(self.n_layers):
+                k = self.pool.k_cache[li, : self.batch_size, :, :s, :].clone()
+                v = self.pool.v_cache[li, : self.batch_size, :, :s, :].clone()
+                dyn.update(k, v, li)
+            return dyn
+
+        def update(self, key_states, value_states, layer_idx: int, cache_kwargs=None):
+            import torch
+
+            cache_position = cache_kwargs.get("cache_position") if cache_kwargs else None
+            if cache_position is None:
+                pos = torch.tensor([self._seen_tokens], device=key_states.device, dtype=torch.long)
+            else:
+                pos = cache_position.to(device=key_states.device, dtype=torch.long)
+            self.pool.k_cache[layer_idx, : self.batch_size].index_copy_(2, pos, key_states)
+            self.pool.v_cache[layer_idx, : self.batch_size].index_copy_(2, pos, value_states)
+            end = int(pos.max().item()) + 1
+            if layer_idx == self.n_layers - 1 and end > self._seen_tokens:
+                self._seen_tokens = end
+            return (
+                self.pool.k_cache[layer_idx, : self.batch_size, :, :end, :],
+                self.pool.v_cache[layer_idx, : self.batch_size, :, :end, :],
+            )
+
+    _TALKER_STATIC_CACHE_CLS = _TalkerStaticCache
+    return _TalkerStaticCache
+
+
+def _make_talker_static_cache(pool, batch_size: int, n_layers: int, max_len: int, seen_tokens: int = 0):
+    cls = _get_talker_static_cache_cls()
+    return cls(pool, batch_size, n_layers, max_len, seen_tokens=seen_tokens)
+
+
+class FastTalkerDecodeGraph:
+    """Pure-PyTorch CUDA-Graph wrapper for the 28-layer Qwen3-TTS Talker decode step (seq_len=1).
+
+    Reads weights directly from `talker_model.layers` in-place so per-voice LoRA weight merges
+    (`copy_` on the exact same parameter storage) take effect immediately without recapturing.
+    """
+
+    def __init__(self, talker_model, pool: _TalkerStaticKVPool, batch_size: int, graph_pool=None):
+        import torch
+        from qwen_tts.core.models.modeling_qwen3_tts import rotate_half
+
+        self._rotate_half = rotate_half
+        self.talker_model = talker_model
+        self.pool = pool
+        self.B = int(batch_size)
+        self.n_layers = pool.n_layers
+        self.n_heads = pool.n_heads
+        self.n_kv = pool.n_kv
+        self.head_dim = pool.head_dim
+        self.max_len = pool.max_len
+        self.device = pool.device
+        self.dtype = pool.dtype
+
+        self.k_cache_views = [pool.k_cache[li, : self.B] for li in range(self.n_layers)]
+        self.v_cache_views = [pool.v_cache[li, : self.B] for li in range(self.n_layers)]
+        self.attn_mask_view = pool.attn_mask_buf[: self.B]
+
+        self.in_embeds = torch.zeros(
+            (self.B, 1, pool.hidden_size), device=self.device, dtype=self.dtype
+        )
+        self.pos_ids_buf = torch.zeros((self.B, 1), device=self.device, dtype=torch.long)
+        self.cache_pos_buf = torch.zeros((1,), device=self.device, dtype=torch.long)
+        self.new_mask_val_buf = torch.zeros(
+            (self.B, 1, 1, 1), device=self.device, dtype=self.dtype
+        )
+        self.out_hidden = torch.zeros(
+            (self.B, 1, pool.hidden_size), device=self.device, dtype=self.dtype
+        )
+
+        # Ensure slot 0 is unmasked during probe/warmup so softmax never sees all -inf
+        self.attn_mask_view.fill_(float("-inf"))
+        self.attn_mask_view[:, :, :, 0].zero_()
+
+        self.use_cudnn = self._probe_cudnn_sdpa()
+
+        with torch.inference_mode():
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(device=self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    self._run_body()
+            torch.cuda.current_stream(device=self.device).wait_stream(stream)
+
+            self.graph = torch.cuda.CUDAGraph()
+            if graph_pool is not None:
+                with torch.cuda.graph(self.graph, pool=graph_pool):
+                    self._run_body()
+            else:
+                with torch.cuda.graph(self.graph):
+                    self._run_body()
+
+    def _probe_cudnn_sdpa(self) -> bool:
+        import torch
+
+        try:
+            q = torch.zeros(
+                (self.B, self.n_heads, 1, self.head_dim), device=self.device, dtype=self.dtype
+            )
+            with torch.inference_mode():
+                _ = _talker_sdpa(
+                    q,
+                    self.k_cache_views[0],
+                    self.v_cache_views[0],
+                    self.attn_mask_view,
+                    True,
+                    self.head_dim ** -0.5,
+                )
+            return True
+        except Exception as exc:
+            print(
+                f"[qwen3_worker] cuDNN SDPA unavailable for Talker B={self.B}: {exc}; using explicit GQA matmul",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+    def _run_body(self) -> None:
+        self.attn_mask_view.index_copy_(3, self.cache_pos_buf, self.new_mask_val_buf)
+        cos = self.pool.cos_table[self.pos_ids_buf].unsqueeze(1)
+        sin = self.pool.sin_table[self.pos_ids_buf].unsqueeze(1)
+        x = self.in_embeds
+
+        for li, layer in enumerate(self.talker_model.layers):
+            res = x
+            h = layer.input_layernorm(x)
+            attn = layer.self_attn
+            q = attn.q_norm(
+                attn.q_proj(h).view(self.B, 1, self.n_heads, self.head_dim)
+            ).transpose(1, 2)
+            k = attn.k_norm(
+                attn.k_proj(h).view(self.B, 1, self.n_kv, self.head_dim)
+            ).transpose(1, 2)
+            v = attn.v_proj(h).view(self.B, 1, self.n_kv, self.head_dim).transpose(1, 2)
+            q = (q * cos) + (self._rotate_half(q) * sin)
+            k = (k * cos) + (self._rotate_half(k) * sin)
+            k_l = self.k_cache_views[li]
+            v_l = self.v_cache_views[li]
+            k_l.index_copy_(2, self.cache_pos_buf, k)
+            v_l.index_copy_(2, self.cache_pos_buf, v)
+            out = _talker_sdpa(q, k_l, v_l, self.attn_mask_view, self.use_cudnn, attn.scaling)
+            out = out.transpose(1, 2).reshape(self.B, 1, -1)
+            x = res + attn.o_proj(out)
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+        self.out_hidden.copy_(self.talker_model.norm(x))
+
+    def run(self, inputs_embeds, position_ids, cache_position, new_mask_col=None):
+        self.in_embeds.copy_(inputs_embeds)
+        pos_2d = position_ids[0] if position_ids.ndim == 3 else position_ids
+        self.pos_ids_buf.copy_(pos_2d[:, :1].clamp(0, self.max_len - 1).long())
+        self.cache_pos_buf.copy_(cache_position[:1].long())
+        if new_mask_col is not None:
+            self.new_mask_val_buf.copy_(new_mask_col)
+        else:
+            self.new_mask_val_buf.zero_()
+        self.graph.replay()
+        return self.out_hidden.clone()
+
+
+def _ensure_talker_kv_pool(talker_model, batch_size: int):
+    global _TALKER_KV_POOL, _TALKER_GRAPH_POOL
+    if _TALKER_KV_POOL is not None and _TALKER_KV_POOL.max_batch >= batch_size:
+        return _TALKER_KV_POOL
+
+    import gc
+    import torch
+
+    if _TALKER_KV_POOL is not None:
+        _TALKER_GRAPH_CACHE.clear()
+        _TALKER_GRAPH_POOL = None
+        _TALKER_KV_POOL = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+    _TALKER_KV_POOL = _TalkerStaticKVPool(
+        talker_model, max_batch=batch_size, max_len=_TALKER_STATIC_MAX_LEN
+    )
+    return _TALKER_KV_POOL
+
+
+def _install_fast_talker_decode(model) -> bool:
+    if (
+        os.environ.get("QWEN3_DISABLE_CUDA_GRAPH", "").strip() == "1"
+        or os.environ.get("QWEN3_DISABLE_TALKER_GRAPH", "").strip() == "1"
+    ):
+        return False
+    torch = sys.modules.get("torch")
+    if torch is None or not torch.cuda.is_available():
+        return False
+    try:
+        talker_model = model.model.talker.model
+        orig_forward = talker_model.forward
+        n_layers = int(talker_model.config.num_hidden_layers)
+    except AttributeError:
+        return False
+
+    if getattr(talker_model, "_vs_talker_graph_installed", False):
+        return True
+
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    def _fast_talker_forward(*args, **kwargs):
+        inputs_embeds = kwargs.get("inputs_embeds")
+        past_key_values = kwargs.get("past_key_values")
+        output_hidden_states = kwargs.get("output_hidden_states", False)
+        output_attentions = kwargs.get("output_attentions", False)
+        use_cache = kwargs.get("use_cache", True)
+        attention_mask = kwargs.get("attention_mask")
+        position_ids = kwargs.get("position_ids")
+        cache_position = kwargs.get("cache_position")
+
+        cache_cls = _TALKER_STATIC_CACHE_CLS
+        is_static_cache = cache_cls is not None and isinstance(past_key_values, cache_cls)
+
+        # Pass-through guard for unsupported shapes/options
+        if (
+            output_hidden_states
+            or output_attentions
+            or use_cache is False
+            or inputs_embeds is None
+            or not getattr(inputs_embeds, "is_cuda", False)
+            or inputs_embeds.ndim != 3
+            or not (1 <= inputs_embeds.shape[0] <= 4)
+        ):
+            if is_static_cache:
+                kwargs["past_key_values"] = past_key_values.to_dynamic_cache()
+            return orig_forward(*args, **kwargs)
+
+        batch_size = int(inputs_embeds.shape[0])
+        seq_len = int(inputs_embeds.shape[1])
+
+        # Prefill path: run standard eager prefill, then copy K/V into shared static pool
+        seen_before = past_key_values.get_seq_length() if past_key_values is not None else 0
+        if (
+            seq_len > 1
+            and seen_before == 0
+            and seq_len < _TALKER_STATIC_MAX_LEN
+            and batch_size not in _TALKER_GRAPH_FAILED_KEYS
+        ):
+            if is_static_cache:
+                kwargs["past_key_values"] = None
+            out = orig_forward(*args, **kwargs)
+            pkv = getattr(out, "past_key_values", None)
+            if pkv is None:
+                return out
+            try:
+                kv_pairs = _extract_kv_from_cache(pkv, n_layers)
+                prefill_len = int(kv_pairs[0][0].shape[2])
+                if prefill_len >= _TALKER_STATIC_MAX_LEN:
+                    return out
+                pool = _ensure_talker_kv_pool(talker_model, batch_size)
+                # Lazily capture BEFORE populating live prefill K/V so warmup never clobbers slot 0
+                if batch_size not in _TALKER_GRAPH_CACHE:
+                    global _TALKER_GRAPH_POOL
+                    if _TALKER_GRAPH_POOL is None:
+                        _TALKER_GRAPH_POOL = torch.cuda.graphs.graph_pool_handle()
+                    graph = FastTalkerDecodeGraph(
+                        talker_model, pool, batch_size, graph_pool=_TALKER_GRAPH_POOL
+                    )
+                    _TALKER_GRAPH_CACHE[batch_size] = graph
+                    print(
+                        f"[qwen3_worker] Talker CUDA Graph captured B={batch_size} "
+                        f"max_len={_TALKER_STATIC_MAX_LEN} cudnn={graph.use_cudnn}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                pool.populate_from_prefill(kv_pairs, attention_mask, batch_size, prefill_len)
+                del kv_pairs, pkv
+                out.past_key_values = _make_talker_static_cache(
+                    pool, batch_size, n_layers, _TALKER_STATIC_MAX_LEN, seen_tokens=prefill_len
+                )
+            except Exception as exc:
+                _TALKER_GRAPH_CACHE.pop(batch_size, None)
+                _TALKER_GRAPH_FAILED_KEYS.add(batch_size)
+                print(
+                    f"[qwen3_worker] Talker CUDA Graph setup failed B={batch_size}: {exc}; falling back to eager",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            return out
+
+        # Decode path (seq_len == 1 with our static KV cache)
+        if seq_len == 1 and is_static_cache:
+            if (
+                past_key_values._seen_tokens >= past_key_values.max_len
+                or batch_size in _TALKER_GRAPH_FAILED_KEYS
+            ):
+                kwargs["past_key_values"] = past_key_values.to_dynamic_cache()
+                return orig_forward(*args, **kwargs)
+
+            graph = _TALKER_GRAPH_CACHE.get(batch_size)
+            try:
+                if graph is None:
+                    kwargs["past_key_values"] = past_key_values.to_dynamic_cache()
+                    return orig_forward(*args, **kwargs)
+
+                if cache_position is None:
+                    eff_cache_pos = torch.tensor(
+                        [past_key_values._seen_tokens],
+                        device=inputs_embeds.device,
+                        dtype=torch.long,
+                    )
+                else:
+                    eff_cache_pos = cache_position
+
+                if position_ids is None:
+                    eff_pos_ids = eff_cache_pos[:1].view(1, 1).expand(batch_size, 1)
+                else:
+                    eff_pos_ids = position_ids
+
+                new_mask_col = None
+                if attention_mask is not None and attention_mask.ndim == 2:
+                    zeros = torch.zeros(
+                        (batch_size, 1, 1, 1),
+                        device=inputs_embeds.device,
+                        dtype=inputs_embeds.dtype,
+                    )
+                    neginf = torch.full_like(zeros, float("-inf"))
+                    new_mask_col = torch.where(
+                        attention_mask[:, -1:].bool().view(batch_size, 1, 1, 1),
+                        zeros,
+                        neginf,
+                    )
+
+                hidden = graph.run(inputs_embeds, eff_pos_ids, eff_cache_pos, new_mask_col)
+                past_key_values._seen_tokens += 1
+                return BaseModelOutputWithPast(
+                    last_hidden_state=hidden,
+                    past_key_values=past_key_values,
+                    hidden_states=None,
+                    attentions=None,
+                )
+            except Exception as exc:
+                _TALKER_GRAPH_CACHE.pop(batch_size, None)
+                _TALKER_GRAPH_FAILED_KEYS.add(batch_size)
+                print(
+                    f"[qwen3_worker] Talker CUDA Graph replay failed B={batch_size}: {exc}; falling back to eager",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                kwargs["past_key_values"] = past_key_values.to_dynamic_cache()
+                return orig_forward(*args, **kwargs)
+
+        if is_static_cache:
+            kwargs["past_key_values"] = past_key_values.to_dynamic_cache()
+        return orig_forward(*args, **kwargs)
+
+    talker_model.forward = _fast_talker_forward
+    talker_model._vs_talker_graph_installed = True
     return True
 
 
@@ -797,6 +1392,7 @@ def _load_model(stdout):
             attn_implementation="sdpa",
         )
         _install_fast_code_predictor(_MODEL)
+        _install_fast_talker_decode(_MODEL)
     _send(stdout, {"op": "progress", "stage": "loading_model", "percent": 100})
     return _MODEL
 
@@ -1933,8 +2529,14 @@ def _handle_synthesize_continuous(msg: dict, stdout) -> None:
 
 def _cleanup_vram() -> None:
     global _MODEL, _BASE_SNAPSHOT_DIR, _ACTIVE_LORA_KEY
+    global _CP_GRAPH_POOL, _TALKER_KV_POOL, _TALKER_GRAPH_POOL
+    _TALKER_GRAPH_CACHE.clear()
+    _TALKER_GRAPH_FAILED_KEYS.clear()
+    _TALKER_KV_POOL = None
+    _TALKER_GRAPH_POOL = None
     _CP_GRAPH_CACHE.clear()
     _CP_GRAPH_FAILED_KEYS.clear()
+    _CP_GRAPH_POOL = None
     _PROMPT_CACHE.clear()
     _SPEAKER_EMB_CACHE.clear()
     _ACTIVE_LORA_KEY = None
@@ -1999,6 +2601,7 @@ def main() -> int:
                         "vram_mb": _measure_vram_mb(),
                         "prompt_cache_entries": len(_PROMPT_CACHE),
                         "cuda_graph_entries": len(_CP_GRAPH_CACHE),
+                        "talker_cuda_graph_entries": len(_TALKER_GRAPH_CACHE),
                         "supports_batch": True,
                         "supports_continuous": True,
                         "supports_lora": True,

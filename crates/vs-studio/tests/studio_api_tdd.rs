@@ -620,6 +620,29 @@ async fn elevenlabs_tts_api_tags_autotag_preview_async_generate_history_and_mp3_
 }
 
 #[test]
+fn group_indices_for_gpu_batches_balances_chunks_sorts_by_len_and_runs_phrase_zero_first() {
+    use vs_studio::app::group_indices_for_gpu_batches;
+
+    // 5 items scrambled by length with batch_size=4 -> balanced [3, 2], sorted ascending inside each batch,
+    // and whichever batch holds index 0 runs FIRST for immediate progressive playback!
+    let indices = vec![0, 1, 2, 3, 4];
+    let char_lens = vec![110, 25, 60, 15, 90]; // sorted: [3(15), 1(25), 2(60), 4(90), 0(110)]
+    let batches = group_indices_for_gpu_batches(&indices, &char_lens, 4);
+    assert_eq!(batches, vec![vec![4, 0], vec![3, 1, 2]]);
+
+    // 8 items with batch_size=3 -> balanced [3, 3, 2]
+    let idx8: Vec<usize> = (0..8).collect();
+    let len8 = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    let b8 = group_indices_for_gpu_batches(&idx8, &len8, 3);
+    let sizes: Vec<usize> = b8.iter().map(Vec::len).collect();
+    assert_eq!(sizes, vec![3, 3, 2]);
+    assert!(b8[0].contains(&0));
+
+    // Empty input returns empty vec
+    assert!(group_indices_for_gpu_batches(&[], &[], 3).is_empty());
+}
+
+#[test]
 fn quality_mode_presets_map_to_exact_step_counts_and_default_engine_is_qwen3() {
     use vs_studio::app::{GenerateSpeechInput, QualityMode};
 
@@ -631,13 +654,13 @@ fn quality_mode_presets_map_to_exact_step_counts_and_default_engine_is_qwen3() {
     assert_eq!(QualityMode::parse("unknown").num_step(), 10);
 
     // Default JSON input defaults to engine="qwen3_tts", continuous_take=true, reaction_sfx=false,
-    // batch_size=2 (optimal 8GB VRAM), temperature=0.62, quality_mode="studio", keep_warm=true
+    // batch_size=3 (optimal 8GB VRAM with Talker+CP CUDA Graph), temperature=0.62, quality_mode="studio", keep_warm=true
     let input: GenerateSpeechInput =
         serde_json::from_str(r#"{"text": "Hola mundo."}"#).expect("deserialize default input");
     assert_eq!(input.engine, "qwen3_tts");
     assert!(input.continuous_take, "continuous_take must default to true");
     assert!(!input.reaction_sfx, "reaction_sfx must default to false");
-    assert_eq!(input.resolved_batch_size(), 2);
+    assert_eq!(input.resolved_batch_size(), 3);
     assert!((input.resolved_temperature() - 0.62).abs() < 0.001);
     assert_eq!(input.quality_mode, "studio");
     assert!(!input.force_regenerate);
@@ -2092,18 +2115,17 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
     }
     assert_eq!(done["status"], "completed", "got {done}");
 
-    // Verify GPU batches are strictly style-pure and ordered by earliest phrase index
-    // so phrase #1 arrives first for progressive playback: [default, default] | [dramatic] | [whisper] | [amused]
+    // Verify GPU batches use balanced cross-style length-sorted chunking:
+    // 5 phrases across 4 styles with batch_size=3 -> 2 batches [3, 2], preserving EVERY item's
+    // exact style ref_audio inside the heterogeneous batch!
     let batches = qwen_spy.batches.lock().unwrap();
     assert_eq!(
         batches.len(),
-        4,
-        "5 phrases across 4 styles (2 default, 1 dramatic, 1 whisper, 1 amused) must run in 4 style-pure batches"
+        2,
+        "5 phrases across 4 styles with batch_size=3 must run in 2 balanced cross-style batches"
     );
-    assert_eq!(batches[0].len(), 2);
-    assert_eq!(batches[1].len(), 1);
-    assert_eq!(batches[2].len(), 1);
-    assert_eq!(batches[3].len(), 1);
+    assert_eq!(batches[0].len(), 3);
+    assert_eq!(batches[1].len(), 2);
 
     let ref_name = |r: &SynthRequest| -> String {
         r.ref_audio
@@ -2114,11 +2136,18 @@ async fn multi_style_voice_pack_endpoints_and_heterogeneous_tts_routing() {
             .to_string_lossy()
             .into_owned()
     };
-    assert_eq!(ref_name(&batches[0][0]), "style_default.wav");
-    assert_eq!(ref_name(&batches[0][1]), "style_default.wav");
-    assert_eq!(ref_name(&batches[1][0]), "style_dramatic.wav");
-    assert_eq!(ref_name(&batches[2][0]), "style_whisper.wav");
-    assert_eq!(ref_name(&batches[3][0]), "style_amused.wav");
+    let mut ref_names: Vec<String> = batches.iter().flat_map(|b| b.iter().map(ref_name)).collect();
+    ref_names.sort();
+    assert_eq!(
+        ref_names,
+        vec![
+            "style_amused.wav",
+            "style_default.wav",
+            "style_default.wav",
+            "style_dramatic.wav",
+            "style_whisper.wav",
+        ]
+    );
 
     // Verify phrases_json records resolved_style & resolved_reaction for the Acting Breakdown UI!
     let saved_phrases: Vec<serde_json::Value> =
@@ -2286,8 +2315,8 @@ async fn popover_portal_no_fake_credit_ring_reread_autotag_passes_and_competing_
         "honest local studio metrics #studio-metrics must exist"
     );
     assert!(
-        html_str.contains("2 (Óptimo 8GB)"),
-        "batch size 2 must be clearly marked as 2 (Óptimo 8GB)"
+        html_str.contains("3 (Óptimo 8GB)"),
+        "batch size 3 must be clearly marked as 3 (Óptimo 8GB)"
     );
 
     // Verify #autotag-popover is placed AFTER #studio-root / views (direct child of <body> beside modals, NOT inside .editor-bottom-bar!)
@@ -2558,25 +2587,33 @@ async fn qwen3_batch_sorts_by_style_and_char_length_preserves_order_and_prunes_c
     }
     assert_eq!(done["status"], "completed", "got {done}");
 
-    // 1. Batches MUST be grouped by style_key AND sorted ascending by char length within each style!
+    // 1. Cross-style batches MUST be sorted ascending by char length and execute phrase #1's batch FIRST!
     let batches = qwen_spy.batches.lock().unwrap();
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].len(), 3);
     assert_eq!(batches[1].len(), 3);
 
-    // Batch 0: all 3 `style_default.wav` sorted short -> medium -> long!
-    for (style, _) in &batches[0] {
-        assert_eq!(style, "style_default.wav");
-    }
+    // Batch 0: contains phrase #1 (longest, index 0) paired with the next-longest phrases across styles (36 < 74 < 78)
+    assert!(
+        batches[0].iter().any(|(_, t)| t.contains("primera frase narrativa")),
+        "batch 0 must include phrase #1 for progressive playback"
+    );
     assert!(batches[0][0].1.chars().count() < batches[0][1].1.chars().count());
     assert!(batches[0][1].1.chars().count() < batches[0][2].1.chars().count());
+    assert!(
+        batches[0].iter().any(|(s, _)| s == "style_default.wav")
+            && batches[0].iter().any(|(s, _)| s == "style_dramatic.wav"),
+        "batch 0 must pair compatible lengths across styles"
+    );
 
-    // Batch 1: all 3 `style_dramatic.wav` sorted short -> medium -> long!
-    for (style, _) in &batches[1] {
-        assert_eq!(style, "style_dramatic.wav");
-    }
+    // Batch 1: shortest phrases across styles sorted short -> medium (10 < 11 < 35)
     assert!(batches[1][0].1.chars().count() < batches[1][1].1.chars().count());
     assert!(batches[1][1].1.chars().count() < batches[1][2].1.chars().count());
+    assert!(
+        batches[1].iter().any(|(s, _)| s == "style_default.wav")
+            && batches[1].iter().any(|(s, _)| s == "style_dramatic.wav"),
+        "batch 1 must pair compatible lengths across styles"
+    );
 
     // 2. Final captions & speech phrases MUST remain in EXACT original script order (1..=6) with strictly monotonic timestamps!
     let cap_segs = done["report"]["captions"]["segments"].as_array().unwrap();
@@ -3562,23 +3599,18 @@ async fn continuous_take_mode_coalesces_rolls_context_caches_deterministically_a
         );
     }
 
-    // Verify parallel synthesize_batch grouped strictly by style_key:
-    // 3 default takes -> [2, 1], 1 dramatic -> [1], 1 whisper -> [1] (4 homogeneous batches total!)
+    // Verify parallel synthesize_batch uses default batch_size=3 balanced cross-style chunking:
+    // 5 takes -> [3, 2] (2 batches total instead of 4 style-pure batches!)
     {
         let calls = qwen_spy.batch_calls.lock().unwrap();
         assert_eq!(
             calls.len(),
-            4,
-            "5 takes (3 default, 1 dramatic, 1 whisper) with batch_size=2 must run in 4 style-pure batches"
+            2,
+            "5 takes with default batch_size=3 must run in 2 balanced cross-style batches ([3, 2])"
         );
-        for batch in calls.iter() {
-            assert!(!batch.is_empty() && batch.len() <= 2);
-            let first_style = batch[0].style_key.as_deref();
-            assert!(
-                batch.iter().all(|r| r.style_key.as_deref() == first_style),
-                "GPU batch must NEVER mix different style_keys: {batch:?}"
-            );
-        }
+        let mut batch_sizes: Vec<usize> = calls.iter().map(Vec::len).collect();
+        batch_sizes.sort();
+        assert_eq!(batch_sizes, vec![2, 3]);
         let all_reqs: Vec<&SynthRequest> = calls.iter().flat_map(|c| c.iter()).collect();
         assert_eq!(all_reqs.len(), 5);
         let mut styles: Vec<&str> = all_reqs
@@ -3589,6 +3621,9 @@ async fn continuous_take_mode_coalesces_rolls_context_caches_deterministically_a
         assert_eq!(styles, vec!["default", "default", "default", "dramatic", "whisper"]);
         for r in &all_reqs {
             assert!(!r.allow_rolling);
+            assert!(r.ref_audio.is_some());
+            assert!(r.temperature.is_some());
+            assert!(r.top_p.is_some());
         }
     }
 

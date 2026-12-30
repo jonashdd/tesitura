@@ -295,7 +295,7 @@ class VoiceStudioApp {
       continuousTake: true,
       reactionSfx: false,
       temperature: 0.62,
-      batchSize: 2,
+      batchSize: 3,
       autoTagNiche: "auto",
       polishOnAutoTag: true,
       autoTagPassIndex: 0,
@@ -409,6 +409,7 @@ class VoiceStudioApp {
         niche: this.state.autoTagNiche,
         temperature: this.state.temperature,
         batchSize: this.state.batchSize,
+        batchDefaultVersion: 2,
         speed: this.state.speed,
         masterEnabled: this.state.masterEnabled,
         keepWarm: this.state.keepWarm,
@@ -452,7 +453,9 @@ class VoiceStudioApp {
         this.state.temperature = Math.min(1.1, Math.max(0.4, Number(saved.temperature)));
       }
       if (Number.isFinite(Number(saved.batchSize))) {
-        this.state.batchSize = Math.min(4, Math.max(1, Math.round(Number(saved.batchSize))));
+        const loadedBatch = Math.min(4, Math.max(1, Math.round(Number(saved.batchSize))));
+        const isLegacyDefault = !saved.batchDefaultVersion && loadedBatch === 2;
+        this.state.batchSize = isLegacyDefault ? 3 : loadedBatch;
       }
       if (Number.isFinite(Number(saved.speed))) {
         this.state.speed = Math.min(1.25, Math.max(0.75, Number(saved.speed)));
@@ -901,7 +904,7 @@ class VoiceStudioApp {
       batchVal.textContent = `${this.state.batchSize} ${unitWord} / lote`;
     }
     if (batchDesc) {
-      batchDesc.textContent = "Lote de 2 mantiene pico de ~4.5–5.5 GB VRAM en GPUs de 8 GB con CUDA Graph";
+      batchDesc.textContent = "Lote de 3 con Talker+CP CUDA Graph (~4.8 GB en generación; pico ~6.0–6.8 GB en vocoder). Probá 4 si tenés VRAM libre.";
     }
     document.querySelectorAll("[data-batch-size]").forEach((btn) => {
       btn.disabled = false;
@@ -3027,7 +3030,7 @@ class VoiceStudioApp {
     });
     document.querySelectorAll("[data-batch-size]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.state.batchSize = Number(btn.dataset.batchSize) || 2;
+        this.state.batchSize = Number(btn.dataset.batchSize) || 3;
         this.updateControlVisuals();
         this.scheduleSaveDraft();
       });
@@ -3059,7 +3062,7 @@ class VoiceStudioApp {
       this.state.continuousTake = true;
       this.state.reactionSfx = false;
       this.state.temperature = this.state.selectedVoiceId === "narrador_curiosidades_mx" ? 0.72 : 0.62;
-      this.state.batchSize = 2;
+      this.state.batchSize = 3;
       this.state.speed = 1.00;
       this.state.keepWarm = true;
       this.state.forceRegenerate = false;
@@ -3629,7 +3632,7 @@ class VoiceStudioApp {
           this.state.batchSize = Number(bm[1]);
         } else {
           this.state.continuousTake = true;
-          this.state.batchSize = 2;
+          this.state.batchSize = 3;
         }
         if (sp.engine !== "voxcpm2") {
           const t = Number(sp.guidance_scale);

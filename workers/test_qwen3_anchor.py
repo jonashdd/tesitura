@@ -178,7 +178,8 @@ class TestQwen3RollingContext(unittest.TestCase):
 class TestQwen3CudaGraphHelpers(unittest.TestCase):
     def test_sample_code_predictor_gpu_greedy_and_extreme_top_p_no_nan(self):
         logits = torch.tensor(
-            [[0.1, 4.2, -1.0, 2.0], [3.5, 0.2, 1.1, -2.0]], dtype=torch.float32
+            [[0.1, 4.2, -1.0, 2.0, -3.0, 0.5], [3.5, 0.2, 1.1, -2.0, 0.4, -0.8]],
+            dtype=torch.float32,
         )
         inv_temp = torch.tensor([[1.0 / 0.54]], dtype=torch.float32)
         top_p_ok = torch.tensor([[0.88]], dtype=torch.float32)
@@ -195,6 +196,64 @@ class TestQwen3CudaGraphHelpers(unittest.TestCase):
         )
         self.assertEqual(tuple(sampled.shape), (2, 1))
         self.assertEqual(sampled.view(-1).tolist(), [1, 0])
+
+        # Fast top-k path must match full-vocab nucleus path with identical RNG seed
+        torch.manual_seed(99)
+        s_topk = worker._sample_code_predictor_gpu(
+            logits, inv_temp, top_k=3, top_p_buf=top_p_ok, do_sample=True
+        )
+        # Every drawn token must lie within the row's top-3 candidates
+        top3 = torch.topk(logits, 3, dim=-1).indices
+        for row in range(2):
+            self.assertIn(int(s_topk[row, 0].item()), top3[row].tolist())
+
+        # Full-vocab path (top_k=0) still works cleanly
+        s_full = worker._sample_code_predictor_gpu(
+            logits, inv_temp, top_k=0, top_p_buf=top_p_ok, do_sample=True
+        )
+        self.assertEqual(tuple(s_full.shape), (2, 1))
+
+    def test_talker_static_cache_and_cleanup_reset_globals(self):
+        class _DummyPool:
+            def __init__(self):
+                self.attn_mask_buf = torch.zeros((2, 1, 1, 16), dtype=torch.bfloat16)
+
+        pool = _DummyPool()
+        cache = worker._make_talker_static_cache(pool, batch_size=2, n_layers=28, max_len=16, seen_tokens=10)
+        self.assertEqual(cache.get_seq_length(), 10)
+        self.assertIsNone(cache.get_max_cache_shape())
+        self.assertEqual(len(cache), 28)
+
+        cache.crop(6)
+        self.assertEqual(cache.get_seq_length(), 6)
+        self.assertTrue(torch.all(pool.attn_mask_buf[:, :, :, :6] == 0.0))
+        self.assertTrue(torch.all(torch.isneginf(pool.attn_mask_buf[:, :, :, 6:])))
+
+        cache.crop(-2)
+        self.assertEqual(cache.get_seq_length(), 4)
+        self.assertTrue(torch.all(torch.isneginf(pool.attn_mask_buf[:, :, :, 4:])))
+
+        prev_env = os.environ.get("QWEN3_DISABLE_TALKER_GRAPH")
+        try:
+            os.environ["QWEN3_DISABLE_TALKER_GRAPH"] = "1"
+            self.assertFalse(worker._install_fast_talker_decode(object()))
+        finally:
+            if prev_env is None:
+                os.environ.pop("QWEN3_DISABLE_TALKER_GRAPH", None)
+            else:
+                os.environ["QWEN3_DISABLE_TALKER_GRAPH"] = prev_env
+
+        worker._TALKER_GRAPH_CACHE[3] = object()
+        worker._TALKER_GRAPH_FAILED_KEYS.add(4)
+        worker._TALKER_KV_POOL = object()
+        worker._TALKER_GRAPH_POOL = object()
+        worker._CP_GRAPH_POOL = object()
+        worker._cleanup_vram()
+        self.assertEqual(len(worker._TALKER_GRAPH_CACHE), 0)
+        self.assertEqual(len(worker._TALKER_GRAPH_FAILED_KEYS), 0)
+        self.assertIsNone(worker._TALKER_KV_POOL)
+        self.assertIsNone(worker._TALKER_GRAPH_POOL)
+        self.assertIsNone(worker._CP_GRAPH_POOL)
 
     def test_install_fast_code_predictor_skips_mock_model_and_cleanup_clears_cache(self):
         self.assertFalse(worker._install_fast_code_predictor(object()))

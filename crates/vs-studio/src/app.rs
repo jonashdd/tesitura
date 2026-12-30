@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -271,7 +271,7 @@ impl GenerateSpeechInput {
     }
 
     pub fn resolved_batch_size(&self) -> usize {
-        self.batch_size.unwrap_or(2).clamp(1, 4)
+        self.batch_size.unwrap_or(3).clamp(1, 4)
     }
 
     pub fn resolved_guidance_scale(&self) -> f64 {
@@ -704,36 +704,42 @@ pub fn compute_phrase_sampling(
     (rounded_t, top_p)
 }
 
-/// Groups cache-miss phrase indices strictly by `style_key` (or `style@temp` key) so no GPU batch ever mixes
-/// different voice styles (eliminating bf16 left-padding divergence between e.g. `amused` and
-/// `default`), sorting each style group by `(char_len, index)` before chunking to `batch_size`.
-pub fn group_indices_by_style_batches(
+/// Groups cache-miss phrase indices across ALL styles into balanced GPU batches sorted by
+/// `(char_len, index)` to minimize left-padding waste while keeping per-item `ref_audio`,
+/// `ref_text`, `style_key`, `anchor_ref_audio`, `temperature`, and `top_p` independent inside
+/// each batch. Larger balanced chunks come first (e.g. 5 with `batch_size=4` -> `[3, 2]`), and
+/// the batch containing the earliest script index always executes first for progressive playback.
+pub fn group_indices_for_gpu_batches(
     indices: &[usize],
-    style_keys: &[String],
     char_lens: &[usize],
     batch_size: usize,
 ) -> Vec<Vec<usize>> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
     let chunk_cap = batch_size.max(1);
-    let mut by_style: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for &idx in indices {
-        let style = style_keys.get(idx).map(String::as_str).unwrap_or("default");
-        by_style.entry(style).or_default().push(idx);
+    let mut sorted = indices.to_vec();
+    sorted.sort_by(|&a, &b| {
+        char_lens
+            .get(a)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&char_lens.get(b).copied().unwrap_or(0))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let num_batches = sorted.len().div_ceil(chunk_cap);
+    let base = sorted.len() / num_batches;
+    let rem = sorted.len() % num_batches;
+
+    let mut batches = Vec::with_capacity(num_batches);
+    let mut offset = 0usize;
+    for i in 0..num_batches {
+        let len = base + usize::from(i < rem);
+        batches.push(sorted[offset..offset + len].to_vec());
+        offset += len;
     }
 
-    let mut batches = Vec::new();
-    for mut group in by_style.into_values() {
-        group.sort_by(|&a, &b| {
-            char_lens
-                .get(a)
-                .copied()
-                .unwrap_or(0)
-                .cmp(&char_lens.get(b).copied().unwrap_or(0))
-                .then_with(|| a.cmp(&b))
-        });
-        for chunk in group.chunks(chunk_cap) {
-            batches.push(chunk.to_vec());
-        }
-    }
     // Execute whichever batch contains the earliest phrase index first (so phrase #1
     // arrives in Batch 1 for in-order progressive playback while preserving char_len pairing).
     batches.sort_by_key(|b| b.iter().copied().min().unwrap_or(usize::MAX));
@@ -2100,25 +2106,16 @@ impl StudioApp {
                 .enumerate()
                 .filter_map(|(i, (_, is_hit, _))| if !*is_hit { Some(i) } else { None })
                 .collect();
-            let batch_group_keys: Vec<String> = resolved_clips
-                .iter()
-                .map(|c| c.style_key.clone())
-                .collect();
             let char_lens: Vec<usize> = parsed
                 .phrases
                 .iter()
                 .map(|p| p.spoken_text.chars().count())
                 .collect();
-            // Group strictly by `style_key` before sorting by char_len and chunking:
-            // per-item temperature/top_p ride inside each IPC batch item so narration
-            // and dialogue share GPU batches without losing acting contrast!
-            let style_batches = group_indices_by_style_batches(
-                &miss_indices,
-                &batch_group_keys,
-                &char_lens,
-                batch_size,
-            );
-            let total_batches = style_batches.len();
+            // Cross-style length-sorted balanced batching: per-item `ref_audio`, `ref_text`,
+            // `style_key`, `anchor_ref_audio`, `temperature`, and `top_p` travel independently
+            // inside each IPC item, maximizing GPU batch fill on mixed-emotion scripts.
+            let gpu_batches = group_indices_for_gpu_batches(&miss_indices, &char_lens, batch_size);
+            let total_batches = gpu_batches.len();
             let mut synth_done = 0usize;
 
             let synth_res: Result<bool, DomainError> = (|| {
@@ -2147,8 +2144,8 @@ impl StudioApp {
                     });
                 }
 
-                // Synthesize cache-miss phrases/takes in homogeneous same-style GPU batches of `batch_size`
-                for (batch_idx, chunk_indices) in style_batches.iter().enumerate() {
+                // Synthesize cache-miss phrases/takes in balanced cross-style GPU batches of `batch_size`
+                for (batch_idx, chunk_indices) in gpu_batches.iter().enumerate() {
                     if cancel_flag.load(Ordering::SeqCst) {
                         return Ok(true);
                     }

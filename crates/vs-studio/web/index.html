@@ -323,15 +323,15 @@
                   <div id="batch-size-block" class="setting-block">
                     <div class="setting-header">
                       <label class="setting-label">Paralelismo GPU (Batch)</label>
-                      <span id="val-batch-size" class="slider-val">2 tomas / lote</span>
+                      <span id="val-batch-size" class="slider-val">3 tomas / lote</span>
                     </div>
                     <div id="batch-size-group" class="segmented-control cols-4" role="radiogroup" aria-label="Paralelismo GPU">
                       <button type="button" class="seg-pill" data-batch-size="1">1</button>
-                      <button type="button" class="seg-pill active" data-batch-size="2">2 (Óptimo 8GB)</button>
-                      <button type="button" class="seg-pill" data-batch-size="3">3</button>
+                      <button type="button" class="seg-pill" data-batch-size="2">2</button>
+                      <button type="button" class="seg-pill active" data-batch-size="3">3 (Óptimo 8GB)</button>
                       <button type="button" class="seg-pill" data-batch-size="4">4</button>
                     </div>
-                    <div id="batch-size-desc" class="setting-desc">Lote de 2 mantiene pico de ~4.5–5.5 GB VRAM en GPUs de 8 GB con CUDA Graph</div>
+                    <div id="batch-size-desc" class="setting-desc">Lote de 3 con Talker+CP CUDA Graph (~4.8 GB en generación; pico ~6.0–6.8 GB en vocoder). Probá 4 si tenés VRAM libre.</div>
                   </div>
 
                   <div class="setting-block toggle-row">
